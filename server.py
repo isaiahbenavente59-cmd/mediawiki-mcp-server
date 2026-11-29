@@ -36,12 +36,14 @@ def _to_mcp_image(raw_bytes):
 @mcp.tool()
 def search_wiki(wiki: str, query: str, limit: int = 10) -> dict:
     """Search any Fandom wiki subdomain (e.g. 'sonic', 'dragonball', 'marvel') for pages."""
-    return _get(f"https://{_clean_wiki(wiki)}://", params={"action": "query", "list": "search", "srsearch": query, "srlimit": limit, "format": "json"}).json()
+    url = "https://" + wiki.strip() + "://"
+    return _get(url, params={"action": "query", "list": "search", "srsearch": query, "srlimit": limit, "format": "json"}).json()
 
 @mcp.tool()
 def get_article(wiki: str, title: str) -> dict:
     """Fetch full wikitext content (infoboxes, dialogue, trivia) of a Fandom wiki page."""
-    return _get(f"https://{_clean_wiki(wiki)}://", params={"action": "query", "prop": "revisions", "rvprop": "content", "rvslots": "main", "titles": title, "redirects": 1, "format": "json"}).json()
+    url = "https://" + wiki.strip() + "://"
+    return _get(url, params={"action": "query", "prop": "revisions", "rvprop": "content", "rvslots": "main", "titles": title, "redirects": 1, "format": "json"}).json()
 
 @mcp.tool()
 def list_category_members(wiki: str, category: str, limit: int = 25) -> dict:
@@ -88,9 +90,9 @@ def fetch_stealth_page(url: str) -> str:
 @mcp.tool()
 def fetch_wiki_images(wiki: str, query: str, index: int = 0) -> list:
     """Search a Fandom wiki for official character renders, covers, or panels and return the image visually."""
-    sub = _clean_wiki(wiki)
-    api_url = "https://" + sub + "://"
-    data = _get(api_url, params={"action": "query", "generator": "search", "gsrsearch": f"File:{query}", "gsrnamespace": 6, "gsrlimit": 10, "prop": "imageinfo", "iiprop": "url", "format": "json"}).json()
+    sub = wiki.strip()
+    url = "https://" + sub + "://"
+    data = _get(url, params={"action": "query", "generator": "search", "gsrsearch": f"File:{query}", "gsrnamespace": 6, "gsrlimit": 10, "prop": "imageinfo", "iiprop": "url", "format": "json"}).json()
     urls = []
     for p in data.get("query", {}).get("pages", {}).values():
         first_ii = next(iter(p.get("imageinfo", [])), {})
@@ -100,7 +102,7 @@ def fetch_wiki_images(wiki: str, query: str, index: int = 0) -> list:
     if not urls:
         return [f"No wiki files found for '{query}' on {sub}.fandom.com"]
     pick = urls[min(max(0, index), len(urls) - 1)]
-    resp = _get(pick, headers={"Referer": f"https://{sub}://", "Accept": "image/*,*/*"})
+    resp = _get(pick, headers={"Referer": "https://" + sub + "://", "Accept": "image/*,*/*"})
     if resp.status_code != 200 or "text/html" in resp.headers.get("Content-Type", ""):
         return [f"Wiki blocked download ({resp.status_code}). URLs: " + ", ".join(urls)]
     return [f"Found {len(urls)} wiki images on {sub}.fandom.com. Showing: {pick}\nAll URLs: " + ", ".join(urls), _to_mcp_image(resp.content)]
