@@ -7,7 +7,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 mcp = FastMCP("OmniLore", host="0.0.0.0", port=int(os.environ.get("PORT", 10000)), transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"}
-API_UA = {"User-Agent": "OmniLoreMCP/4.0"}
+API_UA = {"User-Agent": "OmniLoreMCP/5.0"}
 
 def _get(url, params=None, headers=None, timeout=20, impersonate="chrome"):
     h = dict(UA)
@@ -16,7 +16,8 @@ def _get(url, params=None, headers=None, timeout=20, impersonate="chrome"):
 
 def _clean_wiki(wiki: str) -> str:
     w = wiki.strip().replace("https://", "").replace("http://", "")
-    return w.partition(".fandom.com")[0].strip("/")
+    sub, _, _ = w.partition(".fandom.com")
+    return sub.strip("/")
 
 def _to_mcp_image(raw_bytes):
     img = PILImage.open(io.BytesIO(raw_bytes))
@@ -93,7 +94,8 @@ def fetch_wiki_images(wiki: str, query: str, index: int = 0) -> list:
     for p in data.get("query", {}).get("pages", {}).values():
         first_ii = next(iter(p.get("imageinfo", [])), {})
         if "url" in first_ii:
-            urls.append(first_ii["url"].partition("/revision/")[0])
+            clean_u, _, _ = first_ii["url"].partition("/revision/")
+            urls.append(clean_u)
     if not urls: return [f"No wiki files found for '{query}' on {w}.fandom.com"]
     pick = urls[min(max(0, index), len(urls) - 1)]
     resp = _get(pick, headers={"Referer": f"https://{w}://", "Accept": "image/*,*/*"})
@@ -103,25 +105,37 @@ def fetch_wiki_images(wiki: str, query: str, index: int = 0) -> list:
 
 @mcp.tool()
 def search_reference_images(query: str, index: int = 0) -> list:
-    """Search AniList, Safebooru, and Jikan for anime/manga character art & panels and return the image visually."""
+    """Search AniList (both name orders + series media) and Safebooru for anime/manga character art & panels."""
     urls = []
-    try:
-        gql = {"query": "query($s:String){Page(perPage:5){characters(search:$s){image{large}}}}", "variables": {"s": query}}
-        al = cffi_requests.post("https://anilist.co", json=gql, headers=API_UA, timeout=15)
-        if al.status_code == 200:
-            for c in al.json().get("data", {}).get("Page", {}).get("characters", []):
-                u = c.get("image", {}).get("large")
-                if u: urls.append(u)
-    except Exception: pass
-    try:
-        tag = query.lower().strip().replace(" ", "_")
-        sb = _get("https://safebooru.org", params={"page": "dapi", "s": "post", "q": "index", "json": 1, "limit": 8, "tags": tag}, headers=API_UA, impersonate=None, timeout=15)
-        if sb.status_code == 200 and sb.text.strip().startswith("["):
-            for post in sb.json():
-                u = post.get("sample_url") or post.get("file_url")
-                if u: urls.append(u if u.startswith("http") else "https:" + u)
-    except Exception: pass
-    if not urls: return [f"No reference images matched '{query}'. Try 'First Last' name or use fetch_wiki_images."]
+    parts = query.strip().split()
+    variants = [query.strip()]
+    if len(parts) == 2:
+        variants.append(f"{parts[1]} {parts[0]}")
+    for qv in variants:
+        try:
+            gql = {"query": "query($s:String){Page(perPage:5){characters(search:$s){image{large}} media(search:$s){coverImage{extraLarge}}}}", "variables": {"s": qv}}
+            al = cffi_requests.post("https://anilist.co", json=gql, headers=API_UA, timeout=15)
+            if al.status_code == 200:
+                pg = al.json().get("data", {}).get("Page", {})
+                for c in pg.get("characters", []):
+                    u = c.get("image", {}).get("large")
+                    if u and u not in urls: urls.append(u)
+                for m in pg.get("media", []):
+                    u = m.get("coverImage", {}).get("extraLarge")
+                    if u and u not in urls: urls.append(u)
+        except Exception: pass
+    for qv in variants:
+        try:
+            tag = qv.lower().replace(" ", "_")
+            sb = _get("https://safebooru.org", params={"page": "dapi", "s": "post", "q": "index", "json": 1, "limit": 6, "tags": tag}, headers=API_UA, impersonate=None, timeout=15)
+            if sb.status_code == 200 and sb.text.strip().startswith("["):
+                for post in sb.json():
+                    u = post.get("sample_url") or post.get("file_url")
+                    if u:
+                        full_u = u if u.startswith("http") else "https:" + u
+                        if full_u not in urls: urls.append(full_u)
+        except Exception: pass
+    if not urls: return [f"No reference images matched '{query}'. Try searching the series title or use fetch_wiki_images."]
     pick = urls[min(max(0, index), len(urls) - 1)]
     return [f"Showing reference for '{query}': {pick}\nAll URLs: " + ", ".join(urls[:6]), _to_mcp_image(_get(pick, headers=API_UA, impersonate=None).content)]
 
