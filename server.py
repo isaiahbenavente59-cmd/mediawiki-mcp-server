@@ -1,10 +1,11 @@
 import os
 import io
 import re
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlparse, urlunparse, urlencode
 from curl_cffi import requests as cffi_requests
 from bs4 import BeautifulSoup
 from PIL import Image as PILImage
+from ddgs import DDGS
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.server.transport_security import TransportSecuritySettings
 
@@ -59,7 +60,7 @@ def _safe_json(resp, context: str) -> dict:
         }
 
 
-def _to_mcp_image(raw_bytes: bytes) -> Image:
+def _to_mcp_image(raw_bytes: bytes, max_dim: int = 1024) -> Image:
     img = PILImage.open(io.BytesIO(raw_bytes))
     if img.mode in ("RGBA", "P", "LA"):
         bg = PILImage.new("RGB", img.size, (255, 255, 255))
@@ -69,10 +70,29 @@ def _to_mcp_image(raw_bytes: bytes) -> Image:
         img = bg
     elif img.mode != "RGB":
         img = img.convert("RGB")
-    img.thumbnail((1024, 1024))
+    img.thumbnail((max_dim, max_dim))
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=85)
     return Image(data=buf.getvalue(), format="jpeg")
+
+
+def _download_image(
+    url: str,
+    headers=None,
+    max_dim: int = 1024,
+    impersonate="chrome",
+    timeout: int = 20,
+):
+    if not url or url.lower().split("?")[0].endswith(SKIP_EXTS):
+        return None
+    try:
+        resp = _get(url, headers=headers, timeout=timeout, impersonate=impersonate)
+        ctype = resp.headers.get("Content-Type", "").lower()
+        if resp.status_code == 200 and "text/html" not in ctype and resp.content:
+            return _to_mcp_image(resp.content, max_dim=max_dim)
+    except Exception:
+        pass
+    return None
 
 
 @mcp.tool()
@@ -260,20 +280,17 @@ def fetch_wiki_images(wiki: str, query: str, index: int = 0) -> list:
     start = min(max(0, index), len(urls) - 1)
     ordered = urls[start:] + urls[:start]
     for pick in ordered:
-        try:
-            img_resp = _get(
-                pick,
-                headers={"Referer": f"https://{sub}.fandom.com/", "Accept": "image/*,*/*"},
-            )
-            if img_resp.status_code == 200 and "text/html" not in img_resp.headers.get("Content-Type", ""):
-                return [
-                    f"Found {len(urls)} wiki images on {sub}.fandom.com. Showing: {pick}\nAll URLs: " + ", ".join(urls),
-                    _to_mcp_image(img_resp.content),
-                ]
-        except Exception:
-            continue
+        img = _download_image(
+            pick,
+            headers={"Referer": f"https://{sub}.fandom.com/", "Accept": "image/*,*/*"},
+        )
+        if img:
+            return [
+                f"Found {len(urls)} wiki images on {sub}.fandom.com. Showing: {pick}\nAll URLs: " + ", ".join(urls),
+                img,
+            ]
 
-    return [f"Wiki blocked image download. URLs: " + ", ".join(urls)]
+    return ["Wiki blocked image download. URLs: " + ", ".join(urls)]
 
 
 @mcp.tool()
@@ -333,17 +350,171 @@ def search_reference_images(query: str, index: int = 0) -> list:
     start = min(max(0, index), len(urls) - 1)
     ordered = urls[start:] + urls[:start]
     for pick in ordered:
-        try:
-            img_resp = _get(pick, headers=API_UA)
-            if img_resp.status_code == 200 and "text/html" not in img_resp.headers.get("Content-Type", ""):
-                return [
-                    f"Showing reference for '{query}': {pick}\nAll URLs: " + ", ".join(urls[:6]),
-                    _to_mcp_image(img_resp.content),
-                ]
-        except Exception:
-            continue
+        img = _download_image(pick, headers=API_UA)
+        if img:
+            return [
+                f"Showing reference for '{query}': {pick}\nAll URLs: " + ", ".join(urls[:6]),
+                img,
+            ]
 
     return [f"Found URLs for '{query}' but image download failed. URLs: " + ", ".join(urls[:6])]
+
+
+@mcp.tool()
+def fetch_manga_chapter_pages(
+    title: str,
+    chapter: str,
+    page_start: int = 1,
+    count: int = 3,
+    language: str = "en",
+) -> list:
+    """Read consecutive manga pages directly from a specific chapter via MangaDex so you can inspect panels, dialogue, and character dynamics first-hand. Paginate with page_start (max 4 pages per call)."""
+    clean_ch = re.sub(r"^(ch(?:apter)?\.?\s*|#)", "", str(chapter).strip(), flags=re.I)
+    if clean_ch.isdigit():
+        clean_ch = str(int(clean_ch))
+    lang = language.strip().lower() or "en"
+    num = min(max(1, count), 4)
+
+    manga_qs = urlencode([
+        ("title", title.strip()),
+        ("limit", "5"),
+        ("order[relevance]", "desc"),
+        ("contentRating[]", "safe"),
+        ("contentRating[]", "suggestive"),
+        ("contentRating[]", "erotica"),
+    ])
+    m_resp = _get(f"https://api.mangadex.org/manga?{manga_qs}", headers=API_UA, impersonate=None, timeout=15)
+    m_data = _safe_json(m_resp, "MangaDex /manga")
+    candidates = m_data.get("data", [])
+    if not candidates:
+        return [f"No manga found on MangaDex for '{title}'. Try find_comic_panels instead."]
+
+    chosen_manga_title = title
+    chosen_chap = None
+    saw_external = False
+
+    for m in candidates:
+        m_id = m.get("id")
+        titles = m.get("attributes", {}).get("title", {})
+        m_title = titles.get("en") or next(iter(titles.values()), title)
+        ch_qs = urlencode([
+            ("manga", m_id),
+            ("chapter", clean_ch),
+            ("translatedLanguage[]", lang),
+            ("limit", "20"),
+            ("order[readableAt]", "desc"),
+            ("contentRating[]", "safe"),
+            ("contentRating[]", "suggestive"),
+            ("contentRating[]", "erotica"),
+        ])
+        c_resp = _get(f"https://api.mangadex.org/chapter?{ch_qs}", headers=API_UA, impersonate=None, timeout=15)
+        c_data = _safe_json(c_resp, "MangaDex /chapter")
+        for ch in c_data.get("data", []):
+            attrs = ch.get("attributes", {})
+            if attrs.get("externalUrl"):
+                saw_external = True
+                continue
+            if attrs.get("pages", 0) > 0:
+                chosen_manga_title = m_title
+                chosen_chap = ch
+                break
+        if chosen_chap:
+            break
+
+    if not chosen_chap:
+        reason = "only external publisher links exist" if saw_external else "chapter is not hosted on MangaDex"
+        return [
+            f"Could not load '{title}' Ch. {clean_ch} ({lang}) from MangaDex ({reason}). "
+            f"Use find_comic_panels with a query like '{title} chapter {clean_ch} manga panel' instead."
+        ]
+
+    chap_id = chosen_chap["id"]
+    chap_title = chosen_chap.get("attributes", {}).get("title") or ""
+    ah_resp = _get(f"https://api.mangadex.org/at-home/server/{chap_id}", headers=API_UA, impersonate=None, timeout=15)
+    ah_data = _safe_json(ah_resp, "MangaDex /at-home")
+    base_url = ah_data.get("baseUrl", "").rstrip("/")
+    ch_obj = ah_data.get("chapter", {})
+    ch_hash = ch_obj.get("hash", "")
+    files = ch_obj.get("dataSaver") or ch_obj.get("data") or []
+    quality_path = "data-saver" if ch_obj.get("dataSaver") else "data"
+
+    if not base_url or not ch_hash or not files:
+        return [f"MangaDex returned no page files for '{chosen_manga_title}' Ch. {clean_ch}. Try find_comic_panels."]
+
+    total = len(files)
+    start_idx = min(max(0, page_start - 1), total - 1)
+    end_idx = min(start_idx + num, total)
+
+    images = []
+    loaded_nums = []
+    for i in range(start_idx, end_idx):
+        page_url = f"{base_url}/{quality_path}/{ch_hash}/{files[i]}"
+        img = _download_image(page_url, headers=API_UA, max_dim=1400, impersonate=None, timeout=20)
+        if img:
+            images.append(img)
+            loaded_nums.append(str(i + 1))
+
+    if not images:
+        return [f"Failed to download pages from MangaDex@Home for '{chosen_manga_title}' Ch. {clean_ch}. Retry or use find_comic_panels."]
+
+    title_suffix = f" - {chap_title}" if chap_title else ""
+    next_hint = (
+        f" Call again with page_start={end_idx + 1} for the next pages."
+        if end_idx < total
+        else " (End of chapter.)"
+    )
+    header = (
+        f"{chosen_manga_title} Ch. {clean_ch}{title_suffix} | "
+        f"Showing page(s) {', '.join(loaded_nums)} of {total}.{next_hint}"
+    )
+    return [header, *images]
+
+
+@mcp.tool()
+def find_comic_panels(query: str, index: int = 0, count: int = 2) -> list:
+    """Search the web for specific manga or Western comic book panels/pages (e.g. 'Invincible #12 Omni-Man panel', 'Chainsaw Man chapter 81 manga page', 'Sonic IDW issue 50 panel') and return them visually."""
+    num = min(max(1, count), 3)
+    try:
+        raw_results = DDGS(timeout=15).images(
+            query.strip(),
+            safesearch="moderate",
+            max_results=15,
+        ) or []
+    except Exception as e:
+        return [f"Panel search failed for '{query}': {e}"]
+
+    if not raw_results:
+        return [f"No comic/manga panels found for '{query}'. Try adding the issue/chapter number, character name, or 'comic page'/'manga panel'."]
+
+    start = min(max(0, index), len(raw_results) - 1)
+    shown_meta = []
+    images = []
+    next_idx = start
+
+    for idx in range(start, len(raw_results)):
+        next_idx = idx + 1
+        item = raw_results[idx]
+        img = _download_image(item.get("image", ""), max_dim=1400, timeout=15)
+        used_url = item.get("image", "")
+        if not img and item.get("thumbnail"):
+            img = _download_image(item["thumbnail"], max_dim=1400, timeout=15)
+            used_url = item["thumbnail"]
+        if img:
+            images.append(img)
+            shown_meta.append(
+                f"[{idx}] {item.get('title', 'Untitled')} | source: {item.get('url', used_url)}"
+            )
+            if len(images) >= num:
+                break
+
+    if not images:
+        urls = [r.get("image", "") for r in raw_results[:6] if r.get("image")]
+        return [f"Found panel matches for '{query}' but image downloads were blocked. URLs: " + ", ".join(urls)]
+
+    remaining = len(raw_results) - next_idx
+    nav_hint = f" Call again with index={next_idx} to browse more ({remaining} left)." if remaining > 0 else ""
+    header = f"Panel matches for '{query}' (showing {len(images)}):{nav_hint}\n" + "\n".join(shown_meta)
+    return [header, *images]
 
 
 if __name__ == "__main__":
