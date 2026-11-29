@@ -1,6 +1,7 @@
 import os
 import io
 import re
+from difflib import SequenceMatcher
 from urllib.parse import urlparse, urlunparse, urlencode
 from curl_cffi import requests as cffi_requests
 from bs4 import BeautifulSoup
@@ -26,6 +27,30 @@ UA = {
 API_UA = {"User-Agent": "OmniLoreMCP/5.0"}
 SKIP_EXTS = (".svg", ".ogg", ".oga", ".ogv", ".mp3", ".mp4", ".wav", ".webm", ".pdf")
 
+BLOCKED_PANEL_HOSTS = (
+    "ytimg.com", "youtube.com", "youtu.be", "tiktok.com", "imdb.com",
+    "rottentomatoes.com", "themoviedb.org", "letterboxd.com", "paramount",
+    "amazon.", "ebay.", "walmart.", "target.", "aliexpress.", "etsy.",
+    "redbubble.", "shutterstock.", "gettyimages.", "alamy.", "istockphoto.",
+)
+PREFERRED_PANEL_HOSTS = (
+    "wikia.nocookie.net", "fandom.com", "readcomiconline", "comicvine",
+    "redd.it", "reddit.com", "imgur.com", "tumblr.com", "blogspot.com",
+    "previewsworld.com", "leagueofcomicgeeks", "idwpublishing",
+    "imagecomics", "mangadex", "viz.com", "comick",
+)
+NOISE_WORDS = (
+    "movie", "trailer", "paramount", "live-action", "live action",
+    "box office", "blu-ray", "gameplay", "walkthrough", "cosplay",
+    "plush", "action figure", "funko", "soundtrack", "wallpaper",
+    "sonic 2", "sonic 3", "sonic movie", "knuckles series",
+)
+WIKI_CHROME_WORDS = (
+    "site-logo", "wiki-wordmark", "favicon", "stub", "spoiler",
+    "disambig", "icon", "badge", "button", "arrow", "discord",
+    "twitter", "youtube", "navbox", "flag_of",
+)
+
 
 def _get(url, params=None, headers=None, timeout=20, impersonate="chrome"):
     h = dict(UA)
@@ -48,6 +73,10 @@ def _clean_wiki(wiki: str) -> str:
     w = w.split("/")[0]
     w = re.sub(r"\.fandom\.com$", "", w)
     return w
+
+
+def _norm_title(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
 
 
 def _safe_json(resp, context: str) -> dict:
@@ -93,6 +122,174 @@ def _download_image(
     except Exception:
         pass
     return None
+
+
+def _score_manga_match(query: str, manga_obj: dict) -> tuple[float, str]:
+    attrs = manga_obj.get("attributes", {})
+    titles_dict = attrs.get("title", {})
+    display = titles_dict.get("en") or next(iter(titles_dict.values()), "Unknown")
+    all_titles = list(titles_dict.values())
+    for alt in attrs.get("altTitles", []):
+        all_titles.extend(alt.values())
+
+    nq = _norm_title(query)
+    best = 0.0
+    for raw_t in all_titles:
+        nt = _norm_title(str(raw_t))
+        if not nt:
+            continue
+        if nq == nt:
+            return 1.0, display
+        score = SequenceMatcher(None, nq, nt).ratio()
+        if len(nq) >= 5 and nt.startswith(nq + " "):
+            score = max(score, 0.85)
+        elif len(nq) >= 6 and f" {nq} " in f" {nt} " and (len(nq) / len(nt)) >= 0.45:
+            score = max(score, 0.78)
+        if score > best:
+            best = score
+    return best, display
+
+
+def _score_panel_result(item: dict, query_lower: str) -> int | None:
+    img_url = (item.get("image") or "").lower()
+    src_url = (item.get("url") or "").lower()
+    title = (item.get("title") or "").lower()
+    combined = f"{img_url} {src_url} {title}"
+
+    if not img_url or img_url.split("?")[0].endswith(SKIP_EXTS):
+        return None
+    for host in BLOCKED_PANEL_HOSTS:
+        if host in img_url or host in src_url:
+            return None
+
+    score = 0
+    for host in PREFERRED_PANEL_HOSTS:
+        if host in img_url or host in src_url:
+            score += 6
+            break
+
+    for kw in ("panel", "comic", "issue", "page", "manga", "chapter", "idw", "archie", "scan"):
+        if kw in combined:
+            score += 2
+
+    for bad in NOISE_WORDS:
+        if bad in combined and bad not in query_lower:
+            score -= 6
+
+    w = int(item.get("width") or 0)
+    h = int(item.get("height") or 0)
+    if w and h:
+        if w < 250 or h < 250:
+            score -= 5
+        aspect = w / h
+        if 0.45 <= aspect <= 0.92:
+            score += 5  # portrait comic/manga page
+        elif 0.92 < aspect <= 1.55:
+            score += 2  # single panel or double-page spread
+        elif aspect >= 1.65:
+            # 16:9 widescreen is usually a movie still or game screenshot
+            score -= 1 if any(k in combined for k in ("panel", "comic", "manga")) else 5
+
+    return score
+
+
+def _wiki_panel_candidates(wiki: str, query: str) -> list[dict]:
+    sub = _clean_wiki(wiki)
+    api = f"https://{sub}.fandom.com/api.php"
+    file_titles = []
+
+    search_resp = _get(
+        api,
+        params={"action": "query", "list": "search", "srsearch": query, "srlimit": 3, "format": "json"},
+    )
+    search_data = _safe_json(search_resp, f"{sub}.fandom.com")
+    page_titles = []
+    for hit in search_data.get("query", {}).get("search", [])[:2]:
+        t = hit.get("title")
+        if t:
+            page_titles.extend([t, f"{t}/Gallery"])
+
+    if page_titles:
+        imgs_resp = _get(
+            api,
+            params={
+                "action": "query",
+                "titles": "|".join(page_titles),
+                "prop": "images",
+                "imlimit": 40,
+                "format": "json",
+            },
+        )
+        imgs_data = _safe_json(imgs_resp, f"{sub}.fandom.com")
+        for page in imgs_data.get("query", {}).get("pages", {}).values():
+            for im in page.get("images", []):
+                ft = im.get("title", "")
+                low = ft.lower()
+                if ft and ft not in file_titles and not low.endswith(SKIP_EXTS) and not any(w in low for w in WIKI_CHROME_WORDS):
+                    file_titles.append(ft)
+
+    results = []
+    seen_urls = set()
+
+    if file_titles:
+        info_resp = _get(
+            api,
+            params={
+                "action": "query",
+                "titles": "|".join(file_titles[:30]),
+                "prop": "imageinfo",
+                "iiprop": "url|size",
+                "format": "json",
+            },
+        )
+        info_data = _safe_json(info_resp, f"{sub}.fandom.com")
+        for p in info_data.get("query", {}).get("pages", {}).values():
+            ii = next(iter(p.get("imageinfo", [])), {})
+            raw_u = ii.get("url", "")
+            w = int(ii.get("width") or 0)
+            h = int(ii.get("height") or 0)
+            if raw_u and w >= 300 and h >= 300:
+                clean_u, _, _ = raw_u.partition("/revision/")
+                if clean_u not in seen_urls and not clean_u.lower().endswith(SKIP_EXTS):
+                    seen_urls.add(clean_u)
+                    results.append({
+                        "title": p.get("title", "Wiki Image"),
+                        "image": clean_u,
+                        "url": f"https://{sub}.fandom.com/wiki/{p.get('title', '').replace(' ', '_')}",
+                        "referer": f"https://{sub}.fandom.com/",
+                    })
+
+    file_search = _get(
+        api,
+        params={
+            "action": "query",
+            "generator": "search",
+            "gsrsearch": f"File:{query}",
+            "gsrnamespace": 6,
+            "gsrlimit": 12,
+            "prop": "imageinfo",
+            "iiprop": "url|size",
+            "format": "json",
+        },
+    )
+    fs_data = _safe_json(file_search, f"{sub}.fandom.com")
+    for p in fs_data.get("query", {}).get("pages", {}).values():
+        ii = next(iter(p.get("imageinfo", [])), {})
+        raw_u = ii.get("url", "")
+        w = int(ii.get("width") or 0)
+        h = int(ii.get("height") or 0)
+        if raw_u and (w >= 300 or w == 0) and (h >= 300 or h == 0):
+            clean_u, _, _ = raw_u.partition("/revision/")
+            if clean_u not in seen_urls and not clean_u.lower().endswith(SKIP_EXTS):
+                seen_urls.add(clean_u)
+                results.append({
+                    "title": p.get("title", "Wiki Image"),
+                    "image": clean_u,
+                    "url": f"https://{sub}.fandom.com/wiki/{p.get('title', '').replace(' ', '_')}",
+                    "referer": f"https://{sub}.fandom.com/",
+                })
+
+    return results
 
 
 @mcp.tool()
@@ -365,19 +562,19 @@ def fetch_manga_chapter_pages(
     title: str,
     chapter: str,
     page_start: int = 1,
-    count: int = 3,
+    count: int = 4,
     language: str = "en",
 ) -> list:
-    """Read consecutive manga pages directly from a specific chapter via MangaDex so you can inspect panels, dialogue, and character dynamics first-hand. Paginate with page_start (max 4 pages per call)."""
+    """Read consecutive manga pages directly from a specific chapter via MangaDex so you can inspect panels, dialogue, and character dynamics first-hand. Uses strict title matching to avoid wrong series. Paginate with page_start (max 5 pages per call; Chapter 1 / volume rips often have 1-3 cover/credit pages at the start)."""
     clean_ch = re.sub(r"^(ch(?:apter)?\.?\s*|#)", "", str(chapter).strip(), flags=re.I)
     if clean_ch.isdigit():
         clean_ch = str(int(clean_ch))
     lang = language.strip().lower() or "en"
-    num = min(max(1, count), 4)
+    num = min(max(1, count), 5)
 
     manga_qs = urlencode([
         ("title", title.strip()),
-        ("limit", "5"),
+        ("limit", "10"),
         ("order[relevance]", "desc"),
         ("contentRating[]", "safe"),
         ("contentRating[]", "suggestive"),
@@ -389,16 +586,29 @@ def fetch_manga_chapter_pages(
     if not candidates:
         return [f"No manga found on MangaDex for '{title}'. Try find_comic_panels instead."]
 
-    chosen_manga_title = title
+    scored = []
+    for m in candidates:
+        sc, disp = _score_manga_match(title, m)
+        scored.append((sc, disp, m))
+    scored.sort(key=lambda x: x[0], reverse=True)
+
+    best_score = scored[0][0]
+    if best_score < 0.70:
+        close = ", ".join(f"'{d}'" for _, d, _ in scored[:3])
+        return [
+            f"No close title match on MangaDex for '{title}' (closest results were: {close}). "
+            f"Refusing to pull an unrelated series. Try the exact official/Japanese title or use find_comic_panels."
+        ]
+
+    matched_only = [item for item in scored if item[0] >= max(0.70, best_score - 0.15)]
+
+    chosen_manga_title = matched_only[0][1]
     chosen_chap = None
     saw_external = False
 
-    for m in candidates:
-        m_id = m.get("id")
-        titles = m.get("attributes", {}).get("title", {})
-        m_title = titles.get("en") or next(iter(titles.values()), title)
+    for _, disp, m in matched_only:
         ch_qs = urlencode([
-            ("manga", m_id),
+            ("manga", m.get("id")),
             ("chapter", clean_ch),
             ("translatedLanguage[]", lang),
             ("limit", "20"),
@@ -415,17 +625,17 @@ def fetch_manga_chapter_pages(
                 saw_external = True
                 continue
             if attrs.get("pages", 0) > 0:
-                chosen_manga_title = m_title
+                chosen_manga_title = disp
                 chosen_chap = ch
                 break
         if chosen_chap:
             break
 
     if not chosen_chap:
-        reason = "only external publisher links exist" if saw_external else "chapter is not hosted on MangaDex"
+        reason = "only external publisher links exist (e.g. MangaPlus/Viz/Webtoon)" if saw_external else "chapter is not hosted directly on MangaDex"
         return [
-            f"Could not load '{title}' Ch. {clean_ch} ({lang}) from MangaDex ({reason}). "
-            f"Use find_comic_panels with a query like '{title} chapter {clean_ch} manga panel' instead."
+            f"Matched '{chosen_manga_title}' on MangaDex, but Ch. {clean_ch} ({lang}) could not be loaded ({reason}). "
+            f"Use find_comic_panels with '{chosen_manga_title} chapter {clean_ch} manga panel' instead."
         ]
 
     chap_id = chosen_chap["id"]
@@ -471,30 +681,51 @@ def fetch_manga_chapter_pages(
 
 
 @mcp.tool()
-def find_comic_panels(query: str, index: int = 0, count: int = 2) -> list:
-    """Search the web for specific manga or Western comic book panels/pages (e.g. 'Invincible #12 Omni-Man panel', 'Chainsaw Man chapter 81 manga page', 'Sonic IDW issue 50 panel') and return them visually."""
+def find_comic_panels(query: str, index: int = 0, count: int = 2, wiki: str = "") -> list:
+    """Find specific manga or Western comic book panels/pages and return them visually. Filters out movie stills, trailers, and merch noise. For franchises with big movies/games (like Sonic IDW, Marvel, DC, TMNT), pass the Fandom wiki subdomain in `wiki` (e.g. wiki='sonic', query='IDW Issue 50') to pull official issue/gallery panels directly with zero SEO noise."""
     num = min(max(1, count), 3)
-    try:
-        raw_results = DDGS(timeout=15).images(
-            query.strip(),
-            safesearch="moderate",
-            max_results=15,
-        ) or []
-    except Exception as e:
-        return [f"Panel search failed for '{query}': {e}"]
+    candidates = []
+    mode_label = "web panel search"
 
-    if not raw_results:
-        return [f"No comic/manga panels found for '{query}'. Try adding the issue/chapter number, character name, or 'comic page'/'manga panel'."]
+    if wiki.strip():
+        candidates = _wiki_panel_candidates(wiki, query.strip())
+        mode_label = f"{_clean_wiki(wiki)}.fandom.com issue/gallery panels"
 
-    start = min(max(0, index), len(raw_results) - 1)
+    if not candidates:
+        q_clean = query.strip()
+        q_low = q_clean.lower()
+        negatives = [f"-{w}" for w in ("movie", "trailer", "gameplay", "cosplay") if w not in q_low]
+        search_q = f"{q_clean} {' '.join(negatives)}".strip()
+        try:
+            raw_results = DDGS(timeout=15).images(
+                search_q,
+                safesearch="moderate",
+                max_results=30,
+            ) or []
+        except Exception as e:
+            return [f"Panel search failed for '{query}': {e}"]
+
+        ranked = []
+        for item in raw_results:
+            sc = _score_panel_result(item, q_low)
+            if sc is not None:
+                ranked.append((sc, item))
+        ranked.sort(key=lambda x: x[0], reverse=True)
+        candidates = [item for _, item in ranked] or raw_results
+
+    if not candidates:
+        return [f"No comic/manga panels found for '{query}'. Try adding the issue/chapter number or passing a Fandom wiki name in `wiki`."]
+
+    start = min(max(0, index), len(candidates) - 1)
     shown_meta = []
     images = []
     next_idx = start
 
-    for idx in range(start, len(raw_results)):
+    for idx in range(start, len(candidates)):
         next_idx = idx + 1
-        item = raw_results[idx]
-        img = _download_image(item.get("image", ""), max_dim=1400, timeout=15)
+        item = candidates[idx]
+        hdrs = {"Referer": item["referer"], "Accept": "image/*,*/*"} if item.get("referer") else None
+        img = _download_image(item.get("image", ""), headers=hdrs, max_dim=1400, timeout=15)
         used_url = item.get("image", "")
         if not img and item.get("thumbnail"):
             img = _download_image(item["thumbnail"], max_dim=1400, timeout=15)
@@ -508,12 +739,12 @@ def find_comic_panels(query: str, index: int = 0, count: int = 2) -> list:
                 break
 
     if not images:
-        urls = [r.get("image", "") for r in raw_results[:6] if r.get("image")]
+        urls = [r.get("image", "") for r in candidates[:6] if r.get("image")]
         return [f"Found panel matches for '{query}' but image downloads were blocked. URLs: " + ", ".join(urls)]
 
-    remaining = len(raw_results) - next_idx
+    remaining = len(candidates) - next_idx
     nav_hint = f" Call again with index={next_idx} to browse more ({remaining} left)." if remaining > 0 else ""
-    header = f"Panel matches for '{query}' (showing {len(images)}):{nav_hint}\n" + "\n".join(shown_meta)
+    header = f"Panel matches for '{query}' via {mode_label} (showing {len(images)}):{nav_hint}\n" + "\n".join(shown_meta)
     return [header, *images]
 
 
