@@ -14,11 +14,6 @@ def _get(url, params=None, headers=None, timeout=20, impersonate="chrome"):
     if headers: h.update(headers)
     return cffi_requests.get(url, params=params, headers=h, impersonate=impersonate, timeout=timeout, allow_redirects=True)
 
-def _clean_wiki(wiki: str) -> str:
-    w = str(wiki).strip().replace("https://", "").replace("http://", "")
-    sub = w.split(".fandom.com").pop(0)
-    return sub.strip("/")
-
 def _to_mcp_image(raw_bytes):
     img = PILImage.open(io.BytesIO(raw_bytes))
     if img.mode in ("RGBA", "P", "LA"):
