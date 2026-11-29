@@ -15,8 +15,8 @@ def _get(url, params=None, headers=None, timeout=20, impersonate="chrome"):
     return cffi_requests.get(url, params=params, headers=h, impersonate=impersonate, timeout=timeout, allow_redirects=True)
 
 def _clean_wiki(wiki: str) -> str:
-    w = wiki.strip().replace("https://", "").replace("http://", "")
-    sub, _, _ = w.partition(".fandom.com")
+    w = str(wiki).strip().replace("https://", "").replace("http://", "")
+    sub = w.split(".fandom.com").pop(0)
     return sub.strip("/")
 
 def _to_mcp_image(raw_bytes):
