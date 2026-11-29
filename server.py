@@ -88,20 +88,22 @@ def fetch_stealth_page(url: str) -> str:
 @mcp.tool()
 def fetch_wiki_images(wiki: str, query: str, index: int = 0) -> list:
     """Search a Fandom wiki for official character renders, covers, or panels and return the image visually."""
-    w = _clean_wiki(wiki)
-    data = _get(f"https://{w}://", params={"action": "query", "generator": "search", "gsrsearch": f"File:{query}", "gsrnamespace": 6, "gsrlimit": 10, "prop": "imageinfo", "iiprop": "url", "format": "json"}).json()
+    sub = _clean_wiki(wiki)
+    api_url = "https://" + sub + "://"
+    data = _get(api_url, params={"action": "query", "generator": "search", "gsrsearch": f"File:{query}", "gsrnamespace": 6, "gsrlimit": 10, "prop": "imageinfo", "iiprop": "url", "format": "json"}).json()
     urls = []
     for p in data.get("query", {}).get("pages", {}).values():
         first_ii = next(iter(p.get("imageinfo", [])), {})
         if "url" in first_ii:
             clean_u, _, _ = first_ii["url"].partition("/revision/")
             urls.append(clean_u)
-    if not urls: return [f"No wiki files found for '{query}' on {w}.fandom.com"]
+    if not urls:
+        return [f"No wiki files found for '{query}' on {sub}.fandom.com"]
     pick = urls[min(max(0, index), len(urls) - 1)]
-    resp = _get(pick, headers={"Referer": f"https://{w}://", "Accept": "image/*,*/*"})
+    resp = _get(pick, headers={"Referer": f"https://{sub}://", "Accept": "image/*,*/*"})
     if resp.status_code != 200 or "text/html" in resp.headers.get("Content-Type", ""):
         return [f"Wiki blocked download ({resp.status_code}). URLs: " + ", ".join(urls)]
-    return [f"Found {len(urls)} wiki images on {w}.fandom.com. Showing: {pick}\nAll URLs: " + ", ".join(urls), _to_mcp_image(resp.content)]
+    return [f"Found {len(urls)} wiki images on {sub}.fandom.com. Showing: {pick}\nAll URLs: " + ", ".join(urls), _to_mcp_image(resp.content)]
 
 @mcp.tool()
 def search_reference_images(query: str, index: int = 0) -> list:
