@@ -4,7 +4,7 @@ import re
 import json
 import html
 from difflib import SequenceMatcher
-from urllib.parse import urlparse, urlunparse, urlencode, urljoin, unquote, parse_qs
+from urllib.parse import urlparse, urlunparse, urlencode, urljoin, unquote, parse_qs, quote
 from curl_cffi import requests as cffi_requests
 from bs4 import BeautifulSoup
 from PIL import Image as PILImage
@@ -39,6 +39,11 @@ NYORA_ENDPOINTS = tuple(
     )
     if u.strip()
 )
+INVIDIOUS_INSTANCES = (
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+    "https://yewtu.be",
+)
 
 UA = {
     "User-Agent": (
@@ -55,6 +60,10 @@ MOBILE_UA = {
     )
 }
 API_UA = {"User-Agent": "OmniLoreMCP/5.0"}
+YT_HEADERS = {
+    "Accept-Language": "en-US,en;q=0.9",
+    "Cookie": "CONSENT=YES+cb.20230531-04-p0.en+FX+908",
+}
 SKIP_EXTS = (".svg", ".ogg", ".oga", ".ogv", ".mp3", ".mp4", ".wav", ".webm", ".pdf")
 
 BLOCKED_PANEL_HOSTS = (
@@ -124,6 +133,11 @@ STOP_WORDS = {
     "scene", "fight", "book", "part", "read", "online", "free", "from",
     "screenshot", "screenshots", "cutscene", "dialogue", "gameplay", "game",
     "video", "youtube", "reddit", "still", "stills", "image", "images",
+    "in-game", "ingame", "pic", "pics", "picture", "pictures",
+}
+REDDIT_STRIP_WORDS = {
+    "screenshot", "screenshots", "gameplay", "in-game", "ingame",
+    "still", "stills", "image", "images", "pic", "pics", "picture", "pictures",
 }
 WIKI_IMG_LAYOUT_WORDS = {
     "thumb", "thumbnail", "frame", "framed", "frameless", "border",
@@ -375,6 +389,106 @@ def _download_page_batch(
         if attempts >= 20:
             break
     return images, loaded, next_idx
+
+
+# -------------------- DIRECT BING WEB & IMAGE SEARCH (CLOUD-FRIENDLY REPLACEMENT FOR DDGS) --------------------
+
+def _bing_image_search(query: str, max_results: int = 30) -> list[dict]:
+    results = []
+    seen = set()
+    try:
+        r = _get(
+            "https://www.bing.com/images/search",
+            params={"q": query.strip(), "form": "HDRSC2", "first": 1},
+            headers={"Accept-Language": "en-US,en;q=0.9", "Referer": "https://www.bing.com/"},
+            timeout=15,
+        )
+        if r.status_code == 200 and not _is_cf_blocked(r):
+            soup = BeautifulSoup(r.text, "html.parser")
+            for a in soup.select("a.iusc[m]"):
+                try:
+                    meta = json.loads(a["m"])
+                except Exception:
+                    continue
+                murl = (meta.get("murl") or "").strip()
+                if not murl or murl in seen:
+                    continue
+                seen.add(murl)
+                results.append({
+                    "title": (meta.get("t") or meta.get("desc") or "").strip(),
+                    "image": murl,
+                    "thumbnail": (meta.get("turl") or "").strip(),
+                    "url": (meta.get("purl") or murl).strip(),
+                    "width": int(meta.get("mw") or 0),
+                    "height": int(meta.get("mh") or 0),
+                })
+                if len(results) >= max_results:
+                    break
+    except Exception:
+        pass
+    return results
+
+
+def _bing_web_search(query: str, max_results: int = 10) -> list[dict]:
+    results = []
+    seen = set()
+    try:
+        r = _get(
+            "https://www.bing.com/search",
+            params={"q": query.strip(), "count": max_results},
+            headers={"Accept-Language": "en-US,en;q=0.9", "Referer": "https://www.bing.com/"},
+            timeout=15,
+        )
+        if r.status_code == 200 and not _is_cf_blocked(r):
+            soup = BeautifulSoup(r.text, "html.parser")
+            for li in soup.select("li.b_algo"):
+                a = li.select_one("h2 a[href]")
+                if not a:
+                    continue
+                href = (a.get("href") or "").strip()
+                title = " ".join(a.get_text(" ").split()).strip()
+                if href.startswith("http") and href not in seen:
+                    seen.add(href)
+                    results.append({"title": title, "href": href})
+                    if len(results) >= max_results:
+                        break
+    except Exception:
+        pass
+    return results
+
+
+def _web_image_search(query: str, max_results: int = 30) -> list[dict]:
+    """Bing Images primary (works reliably on Render), DDGS fallback."""
+    items = _bing_image_search(query, max_results=max_results)
+    if len(items) < 5:
+        try:
+            ddg_items = DDGS(timeout=12).images(query.strip(), safesearch="moderate", max_results=max_results) or []
+            seen = {i.get("image") for i in items}
+            for d in ddg_items:
+                u = d.get("image") or ""
+                if u and u not in seen:
+                    seen.add(u)
+                    items.append(d)
+        except Exception:
+            pass
+    return items
+
+
+def _web_text_search(query: str, max_results: int = 10) -> list[dict]:
+    """Bing Web primary (works reliably on Render), DDGS fallback."""
+    items = _bing_web_search(query, max_results=max_results)
+    if len(items) < 3:
+        try:
+            ddg_items = DDGS(timeout=12).text(query.strip(), max_results=max_results) or []
+            seen = {i.get("href") for i in items}
+            for d in ddg_items:
+                h = d.get("href") or ""
+                if h and h not in seen:
+                    seen.add(h)
+                    items.append({"title": d.get("title", ""), "href": h})
+        except Exception:
+            pass
+    return items
 
 
 def _clean_wikitext_caption(raw: str) -> str:
@@ -942,14 +1056,21 @@ def _extract_html_image_urls(page_html: str, base_url: str, container_selectors:
     return urls
 
 
-# -------------------- REDDIT (ARCTIC SHIFT / PULLPUSH) + MAL (JIKAN) + YOUTUBE --------------------
+# -------------------- REDDIT (VERIFIED ARCTIC SHIFT / PULLPUSH) + MAL (JIKAN) + YOUTUBE --------------------
 
-def _extract_reddit_post_id(url: str) -> str:
-    m = re.search(r"/comments/([a-z0-9]{5,9})", url, flags=re.I)
-    if m:
-        return m.group(1)
-    m2 = re.search(r"redd\.it/([a-z0-9]{5,9})", url, flags=re.I)
-    return m2.group(1) if m2 else ""
+def _parse_reddit_url_parts(url: str) -> tuple[str, str, str]:
+    """Return (post_id, expected_subreddit, slug_text) from a Reddit URL."""
+    parsed = urlparse(url)
+    path = parsed.path
+    m_sub = re.search(r"/r/([^/?#]+)", path, flags=re.I)
+    expected_sub = m_sub.group(1) if m_sub else ""
+    m_id = re.search(r"/comments/([a-z0-9]{5,9})(?:/([^/?#]+))?", path, flags=re.I)
+    if m_id:
+        post_id = m_id.group(1).lower()
+        slug = unquote(m_id.group(2) or "").replace("_", " ").replace("-", " ").strip()
+        return post_id, expected_sub, slug
+    m_short = re.search(r"redd\.it/([a-z0-9]{5,9})", url, flags=re.I)
+    return (m_short.group(1).lower() if m_short else ""), expected_sub, ""
 
 
 def _extract_reddit_post_images(post: dict) -> list[str]:
@@ -1006,6 +1127,36 @@ def _flatten_arctic_comments(items, depth: int = 0, out: list[str] | None = None
     return out
 
 
+def _format_arctic_post_and_comments(post: dict, source_label: str = "Arctic Shift Reddit Archive") -> str:
+    pid = post.get("id", "")
+    lines = [
+        f"[{source_label}] r/{post.get('subreddit', '?')} | u/{post.get('author', '?')} | id: {pid} | score: {post.get('score', '?')}",
+        f"Title: {post.get('title', '')}",
+    ]
+    if post.get("permalink"):
+        lines.append(f"Permalink: https://www.reddit.com{post['permalink']}")
+    if post.get("url"):
+        lines.append(f"Link/Media: {post['url']}")
+    if post.get("selftext"):
+        lines.append("\nPost Body:\n" + post["selftext"][:6000])
+    if pid:
+        try:
+            cr = _get(
+                "https://arctic-shift.photon-reddit.com/api/comments/tree",
+                params={"link_id": pid, "limit": 40},
+                headers=API_UA,
+                impersonate=None,
+                timeout=15,
+            )
+            if cr.status_code == 200 and cr.text.strip().startswith("{"):
+                comments = _flatten_arctic_comments(cr.json().get("data") or [], limit=35)
+                if comments:
+                    lines.append("\nTop Comments:\n" + "\n".join(comments))
+        except Exception:
+            pass
+    return "\n".join(lines)[:25000]
+
+
 def _fetch_reddit_thread_text(url: str) -> str:
     parsed = urlparse(url)
     path = parsed.path.rstrip("/")
@@ -1020,84 +1171,101 @@ def _fetch_reddit_thread_text(url: str) -> str:
         except Exception:
             continue
 
-    post_id = _extract_reddit_post_id(url)
-    if not post_id:
-        return ""
+    post_id, expected_sub, slug_text = _parse_reddit_url_parts(url)
+    mismatch_note = ""
 
-    # 2. Arctic Shift Archive API (works cleanly from datacenter IPs)
-    try:
-        pr = _get(
-            "https://arctic-shift.photon-reddit.com/api/posts/ids",
-            params={"ids": post_id},
-            headers=API_UA,
-            impersonate=None,
-            timeout=15,
+    # 2. Arctic Shift Archive API by exact ID — with strict ID + subreddit verification
+    if post_id:
+        try:
+            pr = _get(
+                "https://arctic-shift.photon-reddit.com/api/posts/ids",
+                params={"ids": post_id},
+                headers=API_UA,
+                impersonate=None,
+                timeout=15,
+            )
+            if pr.status_code == 200 and pr.text.strip().startswith("{"):
+                posts = pr.json().get("data") or []
+                if posts:
+                    p = posts[0]
+                    got_id = str(p.get("id", "")).lower()
+                    got_sub = str(p.get("subreddit", "")).lower()
+                    if got_id == post_id and (not expected_sub or got_sub == expected_sub.lower()):
+                        return _format_arctic_post_and_comments(p)
+                    mismatch_note = (
+                        f"Post ID '{post_id}' resolved to r/{p.get('subreddit', '?')} "
+                        f"('{str(p.get('title', ''))[:80]}') instead of r/{expected_sub} from your URL."
+                    )
+        except Exception:
+            pass
+
+    # 3. If URL had subreddit + title slug (e.g. mistyped ID), recover the real thread via Arctic Shift title search
+    if expected_sub and slug_text and len(slug_text) >= 4:
+        try:
+            sr = _get(
+                "https://arctic-shift.photon-reddit.com/api/posts/search",
+                params={"subreddit": expected_sub, "title": slug_text, "limit": 5, "sort": "desc"},
+                headers=API_UA,
+                impersonate=None,
+                timeout=15,
+            )
+            if sr.status_code == 200 and sr.text.strip().startswith("{"):
+                hits = sr.json().get("data") or []
+                if hits:
+                    hits.sort(key=lambda h: _title_similarity(slug_text, h.get("title", "")), reverse=True)
+                    best = hits[0]
+                    if _title_similarity(slug_text, best.get("title", "")) >= 0.45:
+                        prefix = f"(Note: {mismatch_note} Recovered matching thread by slug.)\n" if mismatch_note else ""
+                        return prefix + _format_arctic_post_and_comments(best, source_label="Arctic Shift Slug Recovery")
+        except Exception:
+            pass
+
+    # 4. PullPush Archive API fallback (with subreddit verification)
+    if post_id:
+        try:
+            pr = _get(
+                "https://api.pullpush.io/reddit/search/submission/",
+                params={"ids": post_id},
+                headers=API_UA,
+                impersonate=None,
+                timeout=15,
+            )
+            if pr.status_code == 200 and pr.text.strip().startswith("{"):
+                posts = pr.json().get("data") or []
+                if posts:
+                    p = posts[0]
+                    got_sub = str(p.get("subreddit", "")).lower()
+                    if not expected_sub or got_sub == expected_sub.lower():
+                        lines = [
+                            f"[PullPush Reddit Archive] r/{p.get('subreddit', '?')} | u/{p.get('author', '?')}",
+                            f"Title: {p.get('title', '')}",
+                        ]
+                        if p.get("selftext"):
+                            lines.append("\nPost Body:\n" + p["selftext"][:6000])
+                        cr = _get(
+                            "https://api.pullpush.io/reddit/search/comment/",
+                            params={"link_id": f"t3_{post_id}", "size": 30},
+                            headers=API_UA,
+                            impersonate=None,
+                            timeout=15,
+                        )
+                        if cr.status_code == 200 and cr.text.strip().startswith("{"):
+                            c_lines = [
+                                f"- u/{c.get('author', '?')}: {(c.get('body') or '')[:600]}"
+                                for c in (cr.json().get("data") or [])
+                                if c.get("body") and c.get("body") not in ("[deleted]", "[removed]")
+                            ]
+                            if c_lines:
+                                lines.append("\nComments:\n" + "\n".join(c_lines))
+                        return "\n".join(lines)[:25000]
+        except Exception:
+            pass
+
+    if mismatch_note:
+        return (
+            f"Reddit ID mismatch: {mismatch_note} "
+            f"Verify the exact Reddit post URL (include the full /r/<subreddit>/comments/<id>/<title_slug>/ path)."
         )
-        if pr.status_code == 200 and pr.text.strip().startswith("{"):
-            posts = pr.json().get("data") or []
-            if posts:
-                p = posts[0]
-                lines = [
-                    f"[Arctic Shift Reddit Archive] r/{p.get('subreddit', '?')} | u/{p.get('author', '?')} | score: {p.get('score', '?')}",
-                    f"Title: {p.get('title', '')}",
-                ]
-                if p.get("url"):
-                    lines.append(f"Link/Media: {p['url']}")
-                if p.get("selftext"):
-                    lines.append("\nPost Body:\n" + p["selftext"][:6000])
-                cr = _get(
-                    "https://arctic-shift.photon-reddit.com/api/comments/tree",
-                    params={"link_id": post_id, "limit": 40},
-                    headers=API_UA,
-                    impersonate=None,
-                    timeout=15,
-                )
-                if cr.status_code == 200 and cr.text.strip().startswith("{"):
-                    comments = _flatten_arctic_comments(cr.json().get("data") or [], limit=35)
-                    if comments:
-                        lines.append("\nTop Comments:\n" + "\n".join(comments))
-                return "\n".join(lines)[:25000]
-    except Exception:
-        pass
-
-    # 3. PullPush Archive API fallback
-    try:
-        pr = _get(
-            "https://api.pullpush.io/reddit/search/submission/",
-            params={"ids": post_id},
-            headers=API_UA,
-            impersonate=None,
-            timeout=15,
-        )
-        if pr.status_code == 200 and pr.text.strip().startswith("{"):
-            posts = pr.json().get("data") or []
-            if posts:
-                p = posts[0]
-                lines = [
-                    f"[PullPush Reddit Archive] r/{p.get('subreddit', '?')} | u/{p.get('author', '?')}",
-                    f"Title: {p.get('title', '')}",
-                ]
-                if p.get("selftext"):
-                    lines.append("\nPost Body:\n" + p["selftext"][:6000])
-                cr = _get(
-                    "https://api.pullpush.io/reddit/search/comment/",
-                    params={"link_id": f"t3_{post_id}", "size": 30},
-                    headers=API_UA,
-                    impersonate=None,
-                    timeout=15,
-                )
-                if cr.status_code == 200 and cr.text.strip().startswith("{"):
-                    c_lines = [
-                        f"- u/{c.get('author', '?')}: {(c.get('body') or '')[:600]}"
-                        for c in (cr.json().get("data") or [])
-                        if c.get("body") and c.get("body") not in ("[deleted]", "[removed]")
-                    ]
-                    if c_lines:
-                        lines.append("\nComments:\n" + "\n".join(c_lines))
-                return "\n".join(lines)[:25000]
-    except Exception:
-        pass
-
     return ""
 
 
@@ -1175,7 +1343,7 @@ def _fetch_reddit_url_images(url: str) -> list[str]:
         except Exception:
             continue
 
-    post_id = _extract_reddit_post_id(url)
+    post_id, expected_sub, _ = _parse_reddit_url_parts(url)
     if post_id:
         try:
             pr = _get(
@@ -1188,9 +1356,11 @@ def _fetch_reddit_url_images(url: str) -> list[str]:
             if pr.status_code == 200 and pr.text.strip().startswith("{"):
                 posts = pr.json().get("data") or []
                 if posts:
-                    urls = _extract_reddit_post_images(posts[0])
-                    if urls:
-                        return urls
+                    p = posts[0]
+                    if not expected_sub or str(p.get("subreddit", "")).lower() == expected_sub.lower():
+                        urls = _extract_reddit_post_images(p)
+                        if urls:
+                            return urls
         except Exception:
             pass
     return []
@@ -1201,8 +1371,12 @@ def _search_reddit_screenshots(query: str, subreddit: str = "") -> list[dict]:
     results = []
     seen_imgs = set()
 
+    # Strip media words ("screenshot", "gameplay") so Arctic Shift matches real Reddit titles
+    clean_words = [w for w in query.strip().split() if w.lower() not in REDDIT_STRIP_WORDS]
+    as_query = " ".join(clean_words) or query.strip()
+
     # 1. Arctic Shift API search (cloud-friendly, returns real Reddit posts with i.redd.it/gallery URLs)
-    as_params = {"title": query.strip(), "limit": 25, "sort": "desc"}
+    as_params = {"title": as_query, "limit": 25, "sort": "desc"}
     if sub:
         as_params["subreddit"] = sub
     try:
@@ -1235,61 +1409,26 @@ def _search_reddit_screenshots(query: str, subreddit: str = "") -> list[dict]:
     except Exception:
         pass
 
-    # 2. Direct Reddit JSON search if Arctic Shift found fewer than 3
-    if len(results) < 3:
-        search_path = f"/r/{sub}/search.json" if sub else "/search.json"
-        params = {"q": query.strip(), "sort": "relevance", "t": "all", "limit": 15, "raw_json": 1}
-        if sub:
-            params["restrict_sr"] = 1
-        try:
-            r = _get(f"https://www.reddit.com{search_path}", params=params, headers=API_UA, impersonate=None, timeout=12)
-            if r.status_code == 200 and r.text.strip().startswith("{"):
-                for ch in r.json().get("data", {}).get("children", []):
-                    post = ch.get("data") or {}
-                    if post.get("over_18"):
-                        continue
-                    imgs = _extract_reddit_post_images(post)
-                    permalink = "https://www.reddit.com" + post.get("permalink", "")
-                    ptitle = post.get("title", "Reddit Post")
-                    sub_name = post.get("subreddit_name_prefixed", "r/reddit")
-                    for idx, u in enumerate(imgs[:3]):
-                        if u not in seen_imgs:
-                            seen_imgs.add(u)
-                            label = f"[{sub_name}] {ptitle}" + (f" (img {idx + 1}/{len(imgs)})" if len(imgs) > 1 else "")
-                            results.append({
-                                "title": label,
-                                "image": u,
-                                "url": permalink,
-                                "referer": "https://www.reddit.com/",
-                                "source_tag": "Reddit",
-                            })
-        except Exception:
-            pass
-
-    # 3. DDGS site:reddit.com fallback — strictly verify domain is actually Reddit!
+    # 2. Bing Images site:reddit.com fallback (verified domain)
     if len(results) < 3:
         site_prefix = f"site:reddit.com/r/{sub}" if sub else "site:reddit.com"
-        try:
-            raw = DDGS(timeout=15).images(f"{site_prefix} {query.strip()}", safesearch="moderate", max_results=20) or []
-            for item in raw:
-                u = item.get("image") or ""
-                src_u = item.get("url") or ""
-                if not ("reddit.com" in src_u.lower() or "redd.it" in u.lower()):
-                    continue
-                if u and u not in seen_imgs:
-                    seen_imgs.add(u)
-                    results.append({
-                        "title": f"[Reddit] {item.get('title', 'Reddit Image')}",
-                        "image": u,
-                        "thumbnail": item.get("thumbnail", ""),
-                        "url": src_u or u,
-                        "width": item.get("width", 0),
-                        "height": item.get("height", 0),
-                        "referer": "https://www.reddit.com/",
-                        "source_tag": "Reddit",
-                    })
-        except Exception:
-            pass
+        for item in _bing_image_search(f"{site_prefix} {as_query}", max_results=15):
+            u = item.get("image") or ""
+            src_u = item.get("url") or ""
+            if not ("reddit.com" in src_u.lower() or "redd.it" in u.lower()):
+                continue
+            if u and u not in seen_imgs:
+                seen_imgs.add(u)
+                results.append({
+                    "title": f"[Reddit] {item.get('title', 'Reddit Image')}",
+                    "image": u,
+                    "thumbnail": item.get("thumbnail", ""),
+                    "url": src_u or u,
+                    "width": item.get("width", 0),
+                    "height": item.get("height", 0),
+                    "referer": "https://www.reddit.com/",
+                    "source_tag": "Reddit",
+                })
 
     return results
 
@@ -1306,13 +1445,12 @@ def _score_screenshot_result(item: dict, query_lower: str, core_tokens: list[str
         if host in img_url or host in src_url:
             return None
 
-    # Strict token relevance gate (require >= 60% of core query terms so "Sonic Frontiers final boss" won't match Superstars/Sonic 3)
     matches = sum(1 for tok in core_tokens if _token_in_text(tok, combined))
     if core_tokens:
         if len(core_tokens) <= 2:
             min_needed = len(core_tokens)
         else:
-            min_needed = max(2, int((len(core_tokens) * 3 + 4) // 5))  # ceil(0.6 * N)
+            min_needed = max(2, int((len(core_tokens) * 3 + 4) // 5))
         if matches < min_needed:
             return None
 
@@ -1339,9 +1477,9 @@ def _score_screenshot_result(item: dict, query_lower: str, core_tokens: list[str
         if aspect > 3.2:
             return None
         if 1.25 <= aspect <= 2.15:
-            score += 5  # 16:9 / 4:3 in-game capture or cutscene
+            score += 5
         elif aspect < 0.85:
-            score -= 4  # portrait images are usually posters/box art/character renders
+            score -= 4
 
     return score if score > 0 else None
 
@@ -1388,42 +1526,122 @@ def _fmt_sec(sec: float) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
-def _search_youtube_videos(query: str, max_results: int = 8) -> list[dict]:
+def _parse_yt_initial_data_videos(page_html: str, max_results: int = 8) -> list[dict]:
     videos = []
     seen = set()
 
+    m = re.search(r"(?:var\s+ytInitialData|window\[\"ytInitialData\"\])\s*=\s*", page_html)
+    if m:
+        try:
+            data, _ = json.JSONDecoder().raw_decode(page_html, m.end())
+            stack = [data]
+            while stack and len(videos) < max_results:
+                node = stack.pop()
+                if isinstance(node, dict):
+                    vr = node.get("videoRenderer")
+                    if isinstance(vr, dict):
+                        vid = vr.get("videoId", "")
+                        if re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) and vid not in seen:
+                            seen.add(vid)
+                            t_obj = vr.get("title") or {}
+                            runs = t_obj.get("runs") or []
+                            title = "".join(r.get("text", "") for r in runs).strip() or t_obj.get("simpleText", "").strip()
+                            dur = (vr.get("lengthText") or {}).get("simpleText", "")
+                            videos.append({
+                                "id": vid,
+                                "title": title or f"YouTube Video ({vid})",
+                                "url": f"https://www.youtube.com/watch?v={vid}",
+                                "duration": dur,
+                            })
+                    else:
+                        for v in reversed(list(node.values())):
+                            if isinstance(v, (dict, list)):
+                                stack.append(v)
+                elif isinstance(node, list):
+                    for item in reversed(node):
+                        if isinstance(item, (dict, list)):
+                            stack.append(item)
+        except Exception:
+            pass
+
+    if not videos:
+        for vid in re.findall(r'"videoRenderer"\s*:\s*\{\s*"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"', page_html):
+            if vid not in seen:
+                seen.add(vid)
+                videos.append({
+                    "id": vid,
+                    "title": f"YouTube Video ({vid})",
+                    "url": f"https://www.youtube.com/watch?v={vid}",
+                    "duration": "",
+                })
+                if len(videos) >= max_results:
+                    break
+    return videos
+
+
+def _search_youtube_videos(query: str, max_results: int = 8) -> list[dict]:
+    """Direct YouTube search HTML -> Invidious API -> Bing Web search (no DDGS dependency)."""
+    videos = []
+    seen = set()
+
+    # 1. Direct YouTube search page (ytInitialData)
     try:
-        raw = DDGS(timeout=15).videos(query.strip(), safesearch="moderate", max_results=max_results * 2) or []
-        for item in raw:
-            url = item.get("content") or item.get("href") or item.get("url") or ""
-            vid = _extract_youtube_id(url)
+        r = _get(
+            "https://www.youtube.com/results",
+            params={"search_query": query.strip()},
+            headers=YT_HEADERS,
+            timeout=15,
+        )
+        if r.status_code == 200:
+            for v in _parse_yt_initial_data_videos(r.text, max_results=max_results):
+                if v["id"] not in seen:
+                    seen.add(v["id"])
+                    videos.append(v)
+    except Exception:
+        pass
+
+    # 2. Public Invidious API fallback
+    if len(videos) < 2:
+        for base in INVIDIOUS_INSTANCES:
+            try:
+                ir = _get(
+                    f"{base}/api/v1/search",
+                    params={"q": query.strip(), "type": "video"},
+                    headers=API_UA,
+                    impersonate=None,
+                    timeout=8,
+                )
+                if ir.status_code == 200 and ir.text.strip().startswith("["):
+                    for item in ir.json():
+                        vid = item.get("videoId", "")
+                        if re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) and vid not in seen:
+                            seen.add(vid)
+                            dur_s = item.get("lengthSeconds")
+                            videos.append({
+                                "id": vid,
+                                "title": item.get("title") or f"YouTube Video ({vid})",
+                                "url": f"https://www.youtube.com/watch?v={vid}",
+                                "duration": _fmt_sec(dur_s) if dur_s else "",
+                            })
+                            if len(videos) >= max_results:
+                                break
+                    if videos:
+                        break
+            except Exception:
+                continue
+
+    # 3. Bing Web Search fallback
+    if len(videos) < 2:
+        for hit in _bing_web_search(f"site:youtube.com/watch {query.strip()}", max_results=max_results):
+            vid = _extract_youtube_id(hit.get("href", ""))
             if vid and vid not in seen:
                 seen.add(vid)
                 videos.append({
                     "id": vid,
-                    "title": item.get("title") or f"YouTube Video ({vid})",
+                    "title": hit.get("title") or f"YouTube Video ({vid})",
                     "url": f"https://www.youtube.com/watch?v={vid}",
-                    "duration": item.get("duration") or "",
+                    "duration": "",
                 })
-    except Exception:
-        pass
-
-    if len(videos) < 3:
-        try:
-            raw_t = DDGS(timeout=15).text(f"site:youtube.com/watch {query.strip()}", max_results=max_results) or []
-            for item in raw_t:
-                url = item.get("href") or ""
-                vid = _extract_youtube_id(url)
-                if vid and vid not in seen:
-                    seen.add(vid)
-                    videos.append({
-                        "id": vid,
-                        "title": item.get("title") or f"YouTube Video ({vid})",
-                        "url": f"https://www.youtube.com/watch?v={vid}",
-                        "duration": "",
-                    })
-        except Exception:
-            pass
 
     return videos[:max_results]
 
@@ -1433,7 +1651,7 @@ def _fetch_yt_player_meta(vid: str) -> dict:
     try:
         r = _get(
             f"https://www.youtube.com/watch?v={vid}",
-            headers={"Accept-Language": "en-US,en;q=0.9"},
+            headers=YT_HEADERS,
             timeout=18,
         )
         if r.status_code != 200:
@@ -1590,31 +1808,148 @@ def _fetch_yt_cdn_frames(vid: str, max_count: int = 4) -> list[tuple[str, Image]
 
 # -------------------- FULL-ISSUE WESTERN COMIC HELPERS --------------------
 
-def _ocecomic_fetch_issue_pages(series: str, clean_issue: str) -> tuple[str, str, list[str], str]:
-    """Return (source_label, issue_url, page_urls, err_note) from ocecomic.com (cloud-friendly)."""
-    tokens = _core_tokens(series)
-    s_low = series.lower()
-    direct_issue_hits: list[tuple[float, str, str]] = []
-    series_hits: list[tuple[float, str, str, str]] = []  # (score, cid, title, overview_url)
+def _parse_ocecomic_links(page_html: str) -> list[tuple[str, str, str]]:
+    """Extract (comic_id, title, overview_url) pairs from any OceComic HTML page."""
+    soup = BeautifulSoup(page_html, "html.parser")
+    found = []
     seen_cids = set()
+    for a in soup.select("a[href*='/comic/']"):
+        href = urljoin("https://ocecomic.com/", a.get("href", "")).split("#")[0].split("?")[0]
+        m = re.search(r"https?://ocecomic\.com/comic/(\d+)(?:/([^/?#]+))?", href)
+        if not m:
+            continue
+        cid = m.group(1)
+        tail = m.group(2) or ""
+        title = " ".join(a.get_text(" ").split()).strip()
+        if not title:
+            img = a.find("img")
+            if img and img.get("alt"):
+                title = img["alt"].strip()
+        if not title:
+            title = a.get("title", "").strip()
+        if not title and tail and not re.fullmatch(r"\d+(?:\.\d+)?", tail):
+            title = unquote(tail).replace("-", " ").strip()
+        if cid not in seen_cids and title:
+            seen_cids.add(cid)
+            found.append((cid, title, href))
+    return found
 
-    def score_text(text: str) -> float:
-        low = text.lower()
-        sc = sum(6.0 for tok in tokens if _token_in_text(tok, low))
-        if "idw" in s_low and "archie" in low:
+
+def _ocecomic_direct_search(series: str) -> list[tuple[float, str, str, str]]:
+    """Search ocecomic.com directly via its on-site search form/endpoints (no DDGS needed)."""
+    q = series.strip()
+    q_low = q.lower()
+    tokens = _core_tokens(q)
+    base = "https://ocecomic.com"
+    hdrs = {"Referer": f"{base}/"}
+
+    candidates: list[tuple[float, str, str, str]] = []
+    seen_cids: set[str] = set()
+
+    def score_series(title: str, href: str) -> float:
+        t_clean = re.sub(r"\s*[-|].*ocecomic.*$", "", title, flags=re.I).strip()
+        sim = _title_similarity(q, t_clean)
+        comb = f"{t_clean} {href}".lower()
+        tok_hits = sum(1 for tok in tokens if _token_in_text(tok, comb))
+        if tokens and tok_hits == 0:
+            return 0.0
+        sc = sim * 15.0 + tok_hits * 5.0
+        if "idw" in q_low and "archie" in comb:
             sc -= 12.0
-        if "archie" in s_low and "idw" in low:
+        if "archie" in q_low and "idw" in comb:
             sc -= 12.0
         return sc
 
-    queries = [
-        f"site:ocecomic.com/comic {series.strip()} {clean_issue}",
-        f"site:ocecomic.com/comic {series.strip()}",
+    def harvest(page_html: str):
+        for cid, title, href in _parse_ocecomic_links(page_html):
+            if cid in seen_cids:
+                continue
+            sc = score_series(title, href)
+            if sc > 0:
+                seen_cids.add(cid)
+                candidates.append((sc, cid, title, href))
+
+    # 1. Inspect homepage <form> first to discover exact on-site search route/param
+    probe_urls = [
+        (f"{base}/search", {"q": q}),
+        (f"{base}/search", {"keyword": q}),
+        (f"{base}/search", {"s": q}),
+        (f"{base}/", {"s": q}),
+        (f"{base}/search/{quote(q)}", None),
     ]
-    for q in queries:
+    try:
+        home = _get(base, headers=hdrs, timeout=12)
+        if home.status_code == 200 and not _is_cf_blocked(home):
+            hsoup = BeautifulSoup(home.text, "html.parser")
+            for form in hsoup.find_all("form"):
+                inp = form.find("input", attrs={"name": True, "type": re.compile(r"^(?:text|search)$", re.I)})
+                if not inp:
+                    inp = form.find("input", attrs={"name": re.compile(r"(?:q|s|search|key)", re.I)})
+                if inp and inp.get("name"):
+                    action = urljoin(base + "/", form.get("action") or "/")
+                    entry = (action, {inp["name"]: q})
+                    if entry not in probe_urls:
+                        probe_urls.insert(0, entry)
+                    break
+    except Exception:
+        pass
+
+    for url, params in probe_urls:
         try:
-            hits = DDGS(timeout=15).text(q, max_results=10) or []
-            for h in hits:
+            r = _get(url, params=params, headers=hdrs, timeout=14)
+            if r.status_code == 200 and not _is_cf_blocked(r):
+                before = len(candidates)
+                harvest(r.text)
+                if len(candidates) > before:
+                    break
+        except Exception:
+            continue
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    return candidates
+
+
+def _ocecomic_fetch_issue_pages(series: str, clean_issue: str, series_url: str = "") -> tuple[str, str, list[str], str]:
+    """Return (source_label, issue_url, page_urls, err_note) from ocecomic.com."""
+    tokens = _core_tokens(series)
+    s_low = series.lower()
+    direct_issue_hits: list[tuple[float, str, str]] = []
+    series_hits: list[tuple[float, str, str, str]] = []
+    seen_cids: set[str] = set()
+
+    # 0. Explicit series/issue URL passed by caller
+    if series_url.strip() and "ocecomic.com/comic/" in series_url.lower():
+        m = re.search(r"https?://ocecomic\.com/comic/(\d+)(?:/([^/?#]+))?", series_url.strip())
+        if m:
+            cid, tail = m.group(1), m.group(2) or ""
+            seen_cids.add(cid)
+            if tail and re.fullmatch(r"\d+(?:\.\d+)?", tail) and _issue_matches(clean_issue, tail):
+                direct_issue_hits.append((200.0, f"{series} #{clean_issue}", f"https://ocecomic.com/comic/{cid}/{tail}"))
+            series_hits.append((150.0, cid, series, series_url.strip()))
+
+    # 1. Direct OceComic on-site search (zero DDGS dependency)
+    if not series_hits:
+        for sc, cid, title, href in _ocecomic_direct_search(series):
+            if cid not in seen_cids:
+                seen_cids.add(cid)
+                series_hits.append((sc, cid, title, href))
+
+    # 2. Bing Web Search + DDGS fallback if on-site search missed
+    if not series_hits:
+        def score_text(text: str) -> float:
+            low = text.lower()
+            sc = sum(6.0 for tok in tokens if _token_in_text(tok, low))
+            if "idw" in s_low and "archie" in low:
+                sc -= 12.0
+            if "archie" in s_low and "idw" in low:
+                sc -= 12.0
+            return sc
+
+        for q in (
+            f"site:ocecomic.com/comic {series.strip()} {clean_issue}",
+            f"site:ocecomic.com/comic {series.strip()}",
+        ):
+            for h in _web_text_search(q, max_results=10):
                 href = (h.get("href") or "").strip()
                 t = (h.get("title") or "").strip()
                 m = re.search(r"https?://ocecomic\.com/comic/(\d+)/([^/?#]+)", href)
@@ -1629,15 +1964,12 @@ def _ocecomic_fetch_issue_pages(series: str, clean_issue: str) -> tuple[str, str
                 if cid not in seen_cids:
                     seen_cids.add(cid)
                     series_hits.append((sc, cid, t or series, f"https://ocecomic.com/comic/{cid}/{tail}"))
-        except Exception:
-            continue
-        if direct_issue_hits or len(series_hits) >= 3:
-            break
+            if direct_issue_hits or len(series_hits) >= 3:
+                break
 
     direct_issue_hits.sort(key=lambda x: x[0], reverse=True)
     series_hits.sort(key=lambda x: x[0], reverse=True)
 
-    # 1. Try direct issue URL hits first
     for _, label, iurl in direct_issue_hits[:2]:
         try:
             ir = _get(iurl, headers={"Referer": "https://ocecomic.com/"}, timeout=20)
@@ -1648,19 +1980,17 @@ def _ocecomic_fetch_issue_pages(series: str, clean_issue: str) -> tuple[str, str
         except Exception:
             continue
 
-    # 2. Construct /comic/{cid}/{clean_issue} directly from top matching series IDs
     for _, cid, stitle, surl in series_hits[:3]:
-        candidate_urls = [f"https://ocecomic.com/comic/{cid}/{clean_issue}"]
+        direct_u = f"https://ocecomic.com/comic/{cid}/{clean_issue}"
         try:
-            ir = _get(candidate_urls[0], headers={"Referer": surl}, timeout=20)
+            ir = _get(direct_u, headers={"Referer": surl}, timeout=20)
             if ir.status_code == 200 and not _is_cf_blocked(ir):
-                pages = _extract_html_image_urls(ir.text, ir.url or candidate_urls[0])
+                pages = _extract_html_image_urls(ir.text, ir.url or direct_u)
                 if len(pages) >= 3:
-                    return f"OceComic ({stitle} #{clean_issue})", candidate_urls[0], pages, ""
+                    return f"OceComic ({stitle} #{clean_issue})", direct_u, pages, ""
         except Exception:
             pass
 
-        # Fallback: inspect series overview page for non-numeric issue links
         try:
             sr = _get(surl, headers={"Referer": "https://ocecomic.com/"}, timeout=18)
             if sr.status_code == 200 and not _is_cf_blocked(sr):
@@ -1684,12 +2014,17 @@ def _ocecomic_fetch_issue_pages(series: str, clean_issue: str) -> tuple[str, str
     return "", "", [], f"Could not find '{series}' #{clean_issue} on ocecomic.com"
 
 
-def _grabber_fetch_issue_pages(series: str, clean_issue: str) -> tuple[str, str, list[str], str]:
+def _grabber_fetch_issue_pages(series: str, clean_issue: str, series_url: str = "") -> tuple[str, str, list[str], str]:
     s_low = series.lower()
     series_candidates: list[tuple[float, str, str]] = []
 
+    if series_url.strip() and "grabber.zone/comics/" in series_url.lower():
+        u = series_url.strip().split("#")[0].split("?")[0].rstrip("/") + "/"
+        series_candidates.append((200.0, series, u))
+
     if "sonic" in s_low and ("idw" in s_low or not any(k in s_low for k in ("archie", "fleetway", "universe", "scrapnik", "bad guys", "imposter", "tangle", "fang", "metal legion"))):
-        series_candidates.append((100.0, "IDW Sonic The Hedgehog", "https://grabber.zone/comics/sonic-idw/"))
+        if not any(u.rstrip("/").endswith("/comics/sonic-idw") for _, _, u in series_candidates):
+            series_candidates.append((100.0, "IDW Sonic The Hedgehog", "https://grabber.zone/comics/sonic-idw/"))
 
     try:
         r = _get(
@@ -1747,7 +2082,6 @@ def _grabber_fetch_issue_pages(series: str, clean_issue: str) -> tuple[str, str,
                 for a in csoup.select("li.wp-manga-chapter a, .listing-chapters_wrap a, a[href*='/comics/']"):
                     raw_href = urljoin(s_url, a.get("href", "")).split("#")[0].split("?")[0]
                     ch_clean = raw_href.rstrip("/")
-                    # CRITICAL: must be a child issue path, NEVER the series index URL itself
                     if ch_clean == s_base or not ch_clean.startswith(s_base + "/"):
                         continue
                     rel = ch_clean[len(s_base) + 1 :]
@@ -1775,7 +2109,6 @@ def _grabber_fetch_issue_pages(series: str, clean_issue: str) -> tuple[str, str,
                 if _issue_matches(clean_issue, ct) or _issue_matches(clean_issue, slug):
                     candidate_issue_urls.append((ct or f"{s_title} #{clean_issue}", ch_href))
 
-            # Direct slug fallback for IDW Sonic if chapter list was paginated/AJAX-gated
             if not candidate_issue_urls and s_base.endswith("/comics/sonic-idw") and clean_issue.isdigit():
                 n_int = int(clean_issue)
                 for slug in (f"sonic-the-hedgehog-{n_int:02d}", f"sonic-the-hedgehog-{n_int}", f"issue-{n_int:02d}"):
@@ -1835,30 +2168,23 @@ def _readallcomics_fetch_issue_pages(series: str, clean_issue: str) -> tuple[str
         pass
 
     if not category_urls:
-        try:
-            hits = DDGS(timeout=15).text(
-                f"site:readallcomics.com {series.strip()} {clean_issue}",
-                max_results=8,
-            ) or []
-            seen_u = set()
-            for h in hits:
-                href = (h.get("href") or "").strip()
-                t = (h.get("title") or "").strip()
-                if "readallcomics.com/" not in href or href in seen_u:
-                    continue
-                seen_u.add(href)
-                if "/category/" in href:
+        seen_u = set()
+        for h in _web_text_search(f"site:readallcomics.com {series.strip()} {clean_issue}", max_results=8):
+            href = (h.get("href") or "").strip()
+            t = (h.get("title") or "").strip()
+            if "readallcomics.com/" not in href or href in seen_u:
+                continue
+            seen_u.add(href)
+            if "/category/" in href:
+                sc = score_cat(t, href)
+                if sc > 0:
+                    category_urls.append((sc, t, href))
+            else:
+                comb = f"{t} {href}".lower()
+                if _issue_matches(clean_issue, comb):
                     sc = score_cat(t, href)
                     if sc > 0:
-                        category_urls.append((sc, t, href))
-                else:
-                    comb = f"{t} {href}".lower()
-                    if _issue_matches(clean_issue, comb):
-                        sc = score_cat(t, href)
-                        if sc > 0:
-                            direct_issue_urls.append((sc, t, href))
-        except Exception:
-            pass
+                        direct_issue_urls.append((sc, t, href))
 
     category_urls.sort(key=lambda x: x[0], reverse=True)
     direct_issue_urls.sort(key=lambda x: x[0], reverse=True)
@@ -2229,7 +2555,7 @@ def search_any_mediawiki(base_url: str, query: str = "", title: str = "") -> dic
 
 @mcp.tool()
 def fetch_webpage(url: str) -> str:
-    """Fetch clean readable text from a public webpage URL. Uses Arctic Shift + PullPush archive APIs for Reddit threads, Jikan v4 API for MyAnimeList pages, and Wayback Machine fallback for other blocked pages."""
+    """Fetch clean readable text from a public webpage URL. Uses subreddit-verified Arctic Shift + PullPush archive APIs for Reddit threads (with title-slug recovery), Jikan v4 API for MyAnimeList pages, and Wayback Machine fallback for other blocked pages."""
     target = url.strip()
     low = target.lower()
 
@@ -2460,7 +2786,7 @@ def search_game_screenshots(
     index: int = 0,
     count: int = 3,
 ) -> list:
-    """Search for IN-GAME screenshots, boss fights, cutscene frames, dialogue boxes, and hubworld captures across Reddit (Arctic Shift), YouTube thumbnails, Steam Community, and gaming sites with strict query-term filtering (excludes posters, renders, and boorus). `source` can be 'auto', 'reddit', 'youtube', or 'web'. Optionally set `subreddit` (e.g. 'SonicTheHedgehog')."""
+    """Search for IN-GAME screenshots, boss fights, cutscene frames, dialogue boxes, and hubworld captures across direct YouTube search, Arctic Shift Reddit archive, and Bing Images with strict query-term filtering (excludes posters, renders, and boorus). `source` can be 'auto', 'reddit', 'youtube', or 'web'. Optionally set `subreddit` (e.g. 'SonicTheHedgehog')."""
     num = min(max(1, count), 4)
     src = source.strip().lower() or "auto"
     q_clean = query.strip()
@@ -2478,12 +2804,12 @@ def search_game_screenshots(
             seen_imgs.add(u)
             scored_pool.append((sc + bonus, item))
 
-    # 1. Reddit posts & galleries (via Arctic Shift + verified fallback)
+    # 1. Reddit posts & galleries (via Arctic Shift + Bing site:reddit.com)
     if src in ("auto", "reddit") or subreddit.strip():
         for r_item in _search_reddit_screenshots(q_clean, subreddit=subreddit):
             score_and_add(r_item, bonus=3)
 
-    # 2. YouTube cutscene / gameplay video thumbnails
+    # 2. Direct YouTube search thumbnails (cutscenes / boss fights / hub dialogue)
     if src in ("auto", "youtube"):
         yt_vids = _search_youtube_videos(q_clean, max_results=6)
         for v in yt_vids:
@@ -2499,24 +2825,20 @@ def search_game_screenshots(
                 "source_tag": "YouTube",
             }, bonus=2)
 
-    # 3. Gaming & media screenshot hosts (Steam, GamesRadar, IGN, Imgur, etc.)
+    # 3. Bing Images primary + DDGS fallback
     if src in ("auto", "web"):
         has_cap_word = any(k in q_low for k in ("screenshot", "cutscene", "dialogue", "gameplay", "still"))
         search_q = q_clean if has_cap_word else f"{q_clean} screenshot"
-        try:
-            raw_web = DDGS(timeout=15).images(search_q, safesearch="moderate", max_results=30) or []
-            for item in raw_web:
-                score_and_add({
-                    "title": item.get("title", "Web Screenshot"),
-                    "image": item.get("image", ""),
-                    "thumbnail": item.get("thumbnail", ""),
-                    "url": item.get("url", item.get("image", "")),
-                    "width": item.get("width", 0),
-                    "height": item.get("height", 0),
-                    "source_tag": "Web",
-                })
-        except Exception:
-            pass
+        for item in _web_image_search(search_q, max_results=30):
+            score_and_add({
+                "title": item.get("title", "Web Screenshot"),
+                "image": item.get("image", ""),
+                "thumbnail": item.get("thumbnail", ""),
+                "url": item.get("url", item.get("image", "")),
+                "width": item.get("width", 0),
+                "height": item.get("height", 0),
+                "source_tag": "Web",
+            })
 
     scored_pool.sort(key=lambda x: x[0], reverse=True)
     candidates = [item for _, item in scored_pool]
@@ -2585,7 +2907,7 @@ def fetch_youtube_frames(
     count: int = 4,
     video_index: int = 0,
 ) -> list:
-    """Pull actual IN-VIDEO frames from a YouTube cutscene, boss fight, dialogue compilation, or gameplay video (accepts either a YouTube URL/ID OR a search query). Default mode returns the HD thumbnail + 3 in-video frames plus any timestamped chapter list from the video description. Pass `timestamp` (e.g. '4:12' or '252') to crop consecutive frames right around that exact moment via YouTube's storyboard sheet."""
+    """Pull actual IN-VIDEO frames from a YouTube cutscene, boss fight, dialogue compilation, or gameplay video (accepts either a YouTube URL/ID OR a search query via direct YouTube search). Default mode returns the HD thumbnail + 3 in-video frames plus any timestamped chapter list from the video description. Pass `timestamp` (e.g. '4:12' or '252') to crop consecutive frames right around that exact moment via YouTube's storyboard sheet."""
     num = min(max(1, count), 4)
     vid = _extract_youtube_id(query_or_url)
     search_list = []
@@ -2664,14 +2986,22 @@ def read_comic_issue(
     page_start: int = 1,
     count: int = 4,
     source: str = "auto",
+    series_url: str = "",
 ) -> list:
-    """Read FULL consecutive pages of a Western comic book issue directly from real comic reader sites (OceComic for Image/Invincible/Marvel/DC/Archie; Grabber Zone for Sonic IDW/Archie/tie-ins; ReadAllComics fallback). Paginate with `page_start` (max 5 pages per call). `source` can be 'auto', 'ocecomic', 'grabber', or 'readallcomics'."""
+    """Read FULL consecutive pages of a Western comic book issue directly from real comic reader sites (OceComic direct on-site search for Image/Invincible/Marvel/DC/Archie; Grabber Zone for Sonic IDW/Archie/tie-ins; ReadAllComics fallback). Paginate with `page_start` (max 5 pages per call). `source` can be 'auto', 'ocecomic', 'grabber', or 'readallcomics'. Optionally pass `series_url` if you already know the OceComic or Grabber Zone series URL."""
     clean_num = _clean_issue_num(issue)
     num = min(max(1, count), 5)
     src = source.strip().lower() or "auto"
     s_low = series.lower()
 
-    if src in ("ocecomic", "grabber", "readallcomics"):
+    if series_url.strip():
+        if "ocecomic.com" in series_url.lower():
+            order = ["ocecomic"]
+        elif "grabber.zone" in series_url.lower():
+            order = ["grabber"]
+        else:
+            order = ["ocecomic", "grabber", "readallcomics"]
+    elif src in ("ocecomic", "grabber", "readallcomics"):
         order = [src]
     else:
         order = ["grabber", "ocecomic", "readallcomics"] if "sonic" in s_low else ["ocecomic", "readallcomics", "grabber"]
@@ -2679,9 +3009,9 @@ def read_comic_issue(
     errors = []
     for backend in order:
         if backend == "grabber":
-            label, issue_url, page_urls, err = _grabber_fetch_issue_pages(series, clean_num)
+            label, issue_url, page_urls, err = _grabber_fetch_issue_pages(series, clean_num, series_url=series_url)
         elif backend == "ocecomic":
-            label, issue_url, page_urls, err = _ocecomic_fetch_issue_pages(series, clean_num)
+            label, issue_url, page_urls, err = _ocecomic_fetch_issue_pages(series, clean_num, series_url=series_url)
         else:
             label, issue_url, page_urls, err = _readallcomics_fetch_issue_pages(series, clean_num)
 
@@ -2711,7 +3041,7 @@ def read_comic_issue(
 
     return [
         f"Could not read '{series}' #{clean_num} directly ({'; '.join(errors)}). "
-        f"If you find an ocecomic.com or reader URL via web search, pass it to fetch_page_images."
+        f"If you find an ocecomic.com or reader URL via web search, pass it to fetch_page_images or read_comic_issue(series_url=...)."
     ]
 
 
@@ -2880,7 +3210,7 @@ def find_comic_panels(
     wiki: str = "",
     page_title: str = "",
 ) -> list:
-    """Secondary panel search for single loose comic/manga panels via web search or Fandom galleries. For full consecutive comic issues use read_comic_issue; for manga chapters use fetch_manga_chapter_pages; for game/cutscene screenshots use search_game_screenshots or fetch_youtube_frames."""
+    """Secondary panel search for single loose comic/manga panels via Bing Images or Fandom galleries. For full consecutive comic issues use read_comic_issue; for manga chapters use fetch_manga_chapter_pages; for game/cutscene screenshots use search_game_screenshots or fetch_youtube_frames."""
     num = min(max(1, count), 3)
     candidates = []
     mode_label = "web panel search"
@@ -2898,14 +3228,7 @@ def find_comic_panels(
         tokens = _core_tokens(q_clean)
         has_media_word = any(k in q_low for k in ("comic", "manga", "panel", "page", "issue", "chapter"))
         search_q = q_clean if has_media_word else f"{q_clean} comic panel"
-        try:
-            raw_results = DDGS(timeout=15).images(
-                search_q,
-                safesearch="moderate",
-                max_results=30,
-            ) or []
-        except Exception as e:
-            return [f"Panel search failed for '{query}': {e}"]
+        raw_results = _web_image_search(search_q, max_results=30)
 
         ranked = []
         for item in raw_results:
