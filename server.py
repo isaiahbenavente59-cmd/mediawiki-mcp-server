@@ -17,11 +17,27 @@ try:
 except Exception:
     pass
 
+try:
+    import nyora as nyora_sdk
+except Exception:
+    nyora_sdk = None
+
 mcp = FastMCP(
     "OmniLore",
     host="0.0.0.0",
     port=int(os.environ.get("PORT", 10000)),
     transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+)
+
+PROXY_URL = os.environ.get("PROXY_URL", "").strip()
+NYORA_ENDPOINTS = tuple(
+    u.strip().rstrip("/")
+    for u in (
+        os.environ.get("NYORA_BASE_URL", ""),
+        "https://api.nyora.xyz",
+        "https://api.hasanraza.tech",
+    )
+    if u.strip()
 )
 
 UA = {
@@ -72,12 +88,18 @@ PAGE_IMG_JUNK = (
     "placeholder", "emoji", "1x1", "pixel", "spacer", "banner",
     "button", "badge", "widget", "patreon", "ko-fi", "discord",
     "/uploads/posts/", "/thumbs/", "/poster", "share-image", "og-image",
+    "readallcomics.com/wp-content/themes/", "grabber.zone/wp-content/themes/",
 )
 STOP_WORDS = {
     "the", "a", "an", "of", "and", "or", "in", "on", "at", "to", "for",
     "with", "vs", "versus", "comic", "comics", "manga", "panel", "panels",
     "page", "pages", "issue", "chapter", "ch", "vol", "volume", "art",
-    "scene", "fight", "book", "part", "read", "online", "free",
+    "scene", "fight", "book", "part", "read", "online", "free", "from",
+}
+WIKI_IMG_LAYOUT_WORDS = {
+    "thumb", "thumbnail", "frame", "framed", "frameless", "border",
+    "left", "right", "center", "centre", "none", "baseline", "middle",
+    "sub", "super", "text-top", "text-bottom", "top", "bottom",
 }
 
 
@@ -93,7 +115,27 @@ def _get(url, params=None, headers=None, timeout=20, impersonate="chrome"):
     }
     if impersonate:
         kwargs["impersonate"] = impersonate
+    if PROXY_URL:
+        kwargs["proxies"] = {"http": PROXY_URL, "https": PROXY_URL}
     return cffi_requests.get(url, **kwargs)
+
+
+def _post(url, data=None, json_body=None, headers=None, timeout=20, impersonate="chrome"):
+    h = dict(UA)
+    if headers:
+        h.update(headers)
+    kwargs = {
+        "data": data,
+        "json": json_body,
+        "headers": h,
+        "timeout": timeout,
+        "allow_redirects": True,
+    }
+    if impersonate:
+        kwargs["impersonate"] = impersonate
+    if PROXY_URL:
+        kwargs["proxies"] = {"http": PROXY_URL, "https": PROXY_URL}
+    return cffi_requests.post(url, **kwargs)
 
 
 def _clean_wiki(wiki: str) -> str:
@@ -106,6 +148,42 @@ def _clean_wiki(wiki: str) -> str:
 
 def _norm_title(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+def _norm_filename(name: str) -> str:
+    fn = re.sub(r"^(?:file|image):", "", name.strip(), flags=re.I)
+    return " ".join(fn.replace("_", " ").split()).lower()
+
+
+def _clean_issue_num(raw: str) -> str:
+    s = re.sub(r"^(?:ch(?:apter)?\.?|issue|ep(?:isode)?\.?|#|\s)+", "", str(raw).strip(), flags=re.I)
+    if s.isdigit():
+        return str(int(s))
+    return s
+
+
+def _issue_matches(clean_num: str, text: str) -> bool:
+    if not clean_num or not text:
+        return False
+    low = text.lower()
+    if re.fullmatch(r"\d+(?:\.\d+)?", clean_num):
+        return bool(re.search(rf"(?<!\d)0*{re.escape(clean_num)}(?!\d)", low))
+    return clean_num.lower() in low
+
+
+def _title_similarity(query: str, candidate: str) -> float:
+    nq = _norm_title(query)
+    nt = _norm_title(candidate)
+    if not nq or not nt:
+        return 0.0
+    if nq == nt:
+        return 1.0
+    score = SequenceMatcher(None, nq, nt).ratio()
+    if len(nq) >= 5 and nt.startswith(nq + " "):
+        score = max(score, 0.85)
+    elif len(nq) >= 6 and f" {nq} " in f" {nt} " and (len(nq) / len(nt)) >= 0.45:
+        score = max(score, 0.78)
+    return score
 
 
 def _core_tokens(query: str) -> list[str]:
@@ -197,6 +275,152 @@ def _download_image(
     return None
 
 
+def _download_page_batch(
+    urls: list[str],
+    page_start: int,
+    count: int,
+    referer: str = "",
+    impersonate="chrome",
+    min_dim: int = 280,
+    extra_headers: dict | None = None,
+) -> tuple[list[Image], list[str], int]:
+    total = len(urls)
+    if not total:
+        return [], [], 0
+    start_idx = min(max(0, page_start - 1), total - 1)
+    hdrs = dict(extra_headers or UA)
+    if referer:
+        hdrs["Referer"] = referer
+    hdrs.setdefault("Accept", "image/webp,image/apng,image/*,*/*")
+
+    images = []
+    loaded = []
+    next_idx = start_idx
+    attempts = 0
+    for idx in range(start_idx, total):
+        next_idx = idx + 1
+        attempts += 1
+        img = _download_image(
+            urls[idx],
+            headers=hdrs,
+            max_dim=1400,
+            min_dim=min_dim,
+            reject_banners=True,
+            impersonate=impersonate,
+            timeout=18,
+        )
+        if img:
+            images.append(img)
+            loaded.append(str(idx + 1))
+            if len(images) >= count:
+                break
+        if attempts >= 20:
+            break
+    return images, loaded, next_idx
+
+
+def _clean_wikitext_caption(raw: str) -> str:
+    text = raw.strip()
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    text = re.sub(r"\[\[[^|\]]+\|([^\]]+)\]\]", r"\1", text)
+    text = re.sub(r"\[\[([^\]]+)\]\]", r"\1", text)
+    text = re.sub(r"\{\{[^{}]*\}\}", "", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = text.replace("'''", "").replace("''", "")
+    return " ".join(text.split()).strip()[:220]
+
+
+def _parse_wikitext_images(wikitext: str) -> dict[str, str]:
+    captions: dict[str, str] = {}
+    if not wikitext:
+        return captions
+
+    def record(raw_fn: str, raw_cap: str):
+        key = _norm_filename(raw_fn)
+        if not key or not re.search(r"\.(?:jpg|jpeg|png|webp)$", key):
+            return
+        if any(w in key for w in WIKI_CHROME_WORDS):
+            return
+        cap = _clean_wikitext_caption(raw_cap)
+        if key not in captions or len(cap) > len(captions[key]):
+            captions[key] = cap
+
+    for g_body in re.findall(r"<gallery[^>]*>(.*?)</gallery>", wikitext, flags=re.S | re.I):
+        for line in g_body.splitlines():
+            line = line.strip()
+            if not line or line.startswith("<!--"):
+                continue
+            parts = line.split("|")
+            raw_fn = parts[0].strip()
+            cap_parts = [
+                p.strip() for p in parts[1:]
+                if p.strip() and not re.match(r"^(?:alt|link|widths|heights)\s*=", p.strip(), flags=re.I)
+            ]
+            record(raw_fn, " ".join(cap_parts))
+
+    idx = 0
+    low_wt = wikitext.lower()
+    n = len(wikitext)
+    while idx < n:
+        m = re.search(r"\[\[(?:file|image):", low_wt[idx:])
+        if not m:
+            break
+        start = idx + m.start()
+        pos = start + 2
+        depth = 1
+        while pos < n - 1 and depth > 0:
+            pair = wikitext[pos : pos + 2]
+            if pair == "[[":
+                depth += 1
+                pos += 2
+            elif pair == "]]":
+                depth -= 1
+                pos += 2
+            else:
+                pos += 1
+        if depth == 0:
+            inner = wikitext[start + 2 : pos - 2]
+            parts = []
+            cur = []
+            d = 0
+            i = 0
+            while i < len(inner):
+                if inner[i : i + 2] in ("[[", "{{"):
+                    d += 1
+                    cur.append(inner[i : i + 2])
+                    i += 2
+                elif inner[i : i + 2] in ("]]", "}}"):
+                    d = max(0, d - 1)
+                    cur.append(inner[i : i + 2])
+                    i += 2
+                elif inner[i] == "|" and d == 0:
+                    parts.append("".join(cur))
+                    cur = []
+                    i += 1
+                else:
+                    cur.append(inner[i])
+                    i += 1
+            parts.append("".join(cur))
+
+            raw_fn = parts[0]
+            cap_parts = []
+            for p in parts[1:]:
+                ps = p.strip()
+                pl = ps.lower()
+                if (
+                    not ps
+                    or pl in WIKI_IMG_LAYOUT_WORDS
+                    or re.match(r"^\d*x?\d+px$", pl)
+                    or re.match(r"^(?:upright|alt|link|class|lang|page)\b", pl)
+                ):
+                    continue
+                cap_parts.append(ps)
+            record(raw_fn, " ".join(cap_parts))
+        idx = max(pos, start + 2)
+
+    return captions
+
+
 def _extract_batcave_data(page_html: str) -> dict:
     m = re.search(r"window\.__DATA__\s*=\s*", page_html)
     if not m:
@@ -212,7 +436,6 @@ def _extract_script_image_urls(page_html: str, base_url: str) -> list[str]:
     urls = []
     seen = set()
 
-    # 1. BatCave / DLE window.__DATA__ images array
     data_obj = _extract_batcave_data(page_html)
     raw_list = data_obj.get("images") or data_obj.get("pages") or []
     if isinstance(raw_list, list):
@@ -226,7 +449,6 @@ def _extract_script_image_urls(page_html: str, base_url: str) -> list[str]:
     if urls:
         return urls
 
-    # 2. Scan <script> blocks for embedded reader page arrays (Next.js __next_f, JS image arrays, etc.)
     soup = BeautifulSoup(page_html, "html.parser")
     img_re = re.compile(
         r"https?://[^\"'\s<>\\]+?\.(?:jpg|jpeg|png|webp|avif)(?:\?[^\"'\s<>\\]*)?",
@@ -260,21 +482,11 @@ def _score_manga_match(query: str, manga_obj: dict) -> tuple[float, str]:
     for alt in attrs.get("altTitles", []):
         all_titles.extend(alt.values())
 
-    nq = _norm_title(query)
     best = 0.0
     for raw_t in all_titles:
-        nt = _norm_title(str(raw_t))
-        if not nt:
-            continue
-        if nq == nt:
-            return 1.0, display
-        score = SequenceMatcher(None, nq, nt).ratio()
-        if len(nq) >= 5 and nt.startswith(nq + " "):
-            score = max(score, 0.85)
-        elif len(nq) >= 6 and f" {nq} " in f" {nt} " and (len(nq) / len(nt)) >= 0.45:
-            score = max(score, 0.78)
-        if score > best:
-            best = score
+        sc = _title_similarity(query, str(raw_t))
+        if sc > best:
+            best = sc
     return best, display
 
 
@@ -332,7 +544,12 @@ def _score_panel_result(item: dict, query_lower: str, core_tokens: list[str]) ->
     return score if score > 0 else None
 
 
-def _wiki_images_from_pages(sub: str, page_titles: list[str], tokens: list[str] | None = None) -> list[dict]:
+def _wiki_images_from_pages(
+    sub: str,
+    page_titles: list[str],
+    tokens: list[str] | None = None,
+    query_lower: str = "",
+) -> list[dict]:
     api = f"https://{sub}.fandom.com/api.php"
     expanded = []
     for t in page_titles:
@@ -347,32 +564,82 @@ def _wiki_images_from_pages(sub: str, page_titles: list[str], tokens: list[str] 
     if not expanded:
         return []
 
+    captions_map: dict[str, str] = {}
+    file_source_page: dict[str, str] = {}
+    rev_resp = _get(
+        api,
+        params={
+            "action": "query",
+            "titles": "|".join(expanded[:6]),
+            "prop": "revisions",
+            "rvprop": "content",
+            "rvslots": "main",
+            "redirects": 1,
+            "format": "json",
+        },
+    )
+    rev_data = _safe_json(rev_resp, f"{sub}.fandom.com")
+    for page in rev_data.get("query", {}).get("pages", {}).values():
+        ptitle = page.get("title", "")
+        revs = page.get("revisions") or []
+        if not revs:
+            continue
+        slots = revs[0].get("slots", {})
+        wikitext = (slots.get("main") or {}).get("*") or revs[0].get("*") or ""
+        parsed = _parse_wikitext_images(wikitext)
+        for fk, cap in parsed.items():
+            if fk not in captions_map or len(cap) > len(captions_map[fk]):
+                captions_map[fk] = cap
+            if fk not in file_source_page:
+                file_source_page[fk] = ptitle
+
     file_titles = []
+    seen_norm = set()
     imgs_resp = _get(
         api,
         params={
             "action": "query",
-            "titles": "|".join(expanded[:10]),
+            "titles": "|".join(expanded[:6]),
             "prop": "images",
-            "imlimit": 50,
+            "imlimit": 60,
+            "redirects": 1,
             "format": "json",
         },
     )
     imgs_data = _safe_json(imgs_resp, f"{sub}.fandom.com")
     for page in imgs_data.get("query", {}).get("pages", {}).values():
+        ptitle = page.get("title", "")
         for im in page.get("images", []):
             ft = im.get("title", "")
-            low = ft.lower()
+            nf = _norm_filename(ft)
             if (
                 ft
-                and ft not in file_titles
-                and not low.endswith(SKIP_EXTS)
-                and not any(w in low for w in WIKI_CHROME_WORDS)
+                and nf not in seen_norm
+                and not ft.lower().endswith(SKIP_EXTS)
+                and not any(w in nf for w in WIKI_CHROME_WORDS)
             ):
+                seen_norm.add(nf)
                 file_titles.append(ft)
+                if nf not in file_source_page:
+                    file_source_page[nf] = ptitle
+
+    for fk in captions_map:
+        if fk not in seen_norm:
+            seen_norm.add(fk)
+            file_titles.append(f"File:{fk}")
 
     if not file_titles:
         return []
+
+    if tokens and len(file_titles) > 60:
+        file_titles.sort(
+            key=lambda ft: sum(
+                (6 if tok.isdigit() else 4)
+                for tok in tokens
+                if _token_in_text(tok, f"{_norm_filename(ft)} {captions_map.get(_norm_filename(ft), '').lower()}")
+            ),
+            reverse=True,
+        )
 
     results = []
     seen_urls = set()
@@ -394,31 +661,57 @@ def _wiki_images_from_pages(sub: str, page_titles: list[str], tokens: list[str] 
             raw_u = ii.get("url", "")
             w = int(ii.get("width") or 0)
             h = int(ii.get("height") or 0)
-            if raw_u and (w >= 300 or w == 0) and (h >= 300 or h == 0):
+            if raw_u and (w >= 280 or w == 0) and (h >= 280 or h == 0):
                 clean_u, _, _ = raw_u.partition("/revision/")
                 if clean_u not in seen_urls and not clean_u.lower().endswith(SKIP_EXTS):
                     seen_urls.add(clean_u)
                     title_str = p.get("title", "Wiki Image")
+                    nf = _norm_filename(title_str)
+                    cap = captions_map.get(nf, "")
+                    src_pg = file_source_page.get(nf, "")
                     results.append({
                         "title": title_str,
+                        "caption": cap,
+                        "source_page": src_pg,
                         "image": clean_u,
                         "url": f"https://{sub}.fandom.com/wiki/{title_str.replace(' ', '_')}",
                         "referer": f"https://{sub}.fandom.com/",
                     })
 
     if tokens:
-        results.sort(
-            key=lambda r: sum(1 for tok in tokens if _token_in_text(tok, r["title"].lower())),
-            reverse=True,
-        )
+        def score_wiki_item(r: dict) -> float:
+            fn_low = r["title"].lower()
+            cap_low = (r.get("caption") or "").lower()
+            pg_low = (r.get("source_page") or "").lower()
+            sc = 0.0
+            for tok in tokens:
+                w_num = 7 if tok.isdigit() else 4
+                if _token_in_text(tok, fn_low):
+                    sc += w_num
+                if cap_low and _token_in_text(tok, cap_low):
+                    sc += w_num + 1
+                if pg_low and _token_in_text(tok, pg_low):
+                    sc += 3 if tok.isdigit() else 1
+            if cap_low:
+                sc += 2.0
+            if "idw" in query_lower and "archie" in f"{fn_low} {pg_low}":
+                sc -= 12.0
+            if "archie" in query_lower and "idw" in f"{fn_low} {pg_low}":
+                sc -= 12.0
+            if "cover" in fn_low and "cover" not in query_lower and len(tokens) >= 3:
+                sc -= 2.0
+            return sc
+
+        results.sort(key=score_wiki_item, reverse=True)
     return results
 
 
 def _wiki_panel_candidates(wiki: str, query: str, page_title: str = "") -> list[dict]:
     sub = _clean_wiki(wiki)
     tokens = _core_tokens(query)
+    q_low = query.lower()
     if page_title.strip():
-        return _wiki_images_from_pages(sub, [page_title.strip()], tokens=tokens)
+        return _wiki_images_from_pages(sub, [page_title.strip()], tokens=tokens, query_lower=q_low)
 
     api = f"https://{sub}.fandom.com/api.php"
     search_resp = _get(
@@ -428,22 +721,21 @@ def _wiki_panel_candidates(wiki: str, query: str, page_title: str = "") -> list[
     search_data = _safe_json(search_resp, f"{sub}.fandom.com")
     hits = search_data.get("query", {}).get("search", [])
 
-    q_low = query.lower()
     scored_pages = []
     for rank_idx, hit in enumerate(hits):
         t = hit.get("title", "")
         t_low = t.lower()
-        sc = 0
+        sc = 0.0
         for tok in tokens:
             if _token_in_text(tok, t_low):
-                sc += 6 if tok.isdigit() else 4
+                sc += 8 if tok.isdigit() else 4
         if "idw" in q_low and "archie" in t_low:
-            sc -= 10
+            sc -= 12
         if "archie" in q_low and "idw" in t_low:
-            sc -= 10
+            sc -= 12
         if any(k in q_low for k in ("issue", "comic", "idw", "archie")) and "zone" in t_low and "zone" not in q_low:
             sc -= 6
-        sc -= rank_idx * 0.2
+        sc -= rank_idx * 0.25
         scored_pages.append((sc, t))
 
     scored_pages.sort(key=lambda x: x[0], reverse=True)
@@ -454,7 +746,7 @@ def _wiki_panel_candidates(wiki: str, query: str, page_title: str = "") -> list[
             if sc >= top_sc - 2:
                 chosen_pages.append(t)
 
-    results = _wiki_images_from_pages(sub, chosen_pages, tokens=tokens)
+    results = _wiki_images_from_pages(sub, chosen_pages, tokens=tokens, query_lower=q_low)
     seen_urls = {r["image"] for r in results}
 
     file_search = _get(
@@ -471,7 +763,11 @@ def _wiki_panel_candidates(wiki: str, query: str, page_title: str = "") -> list[
         },
     )
     fs_data = _safe_json(file_search, f"{sub}.fandom.com")
-    for p in fs_data.get("query", {}).get("pages", {}).values():
+    fs_pages = sorted(
+        fs_data.get("query", {}).get("pages", {}).values(),
+        key=lambda p: p.get("index", 999),
+    )
+    for p in fs_pages:
         ii = next(iter(p.get("imageinfo", [])), {})
         raw_u = ii.get("url", "")
         w = int(ii.get("width") or 0)
@@ -480,12 +776,14 @@ def _wiki_panel_candidates(wiki: str, query: str, page_title: str = "") -> list[
         t_low = title_str.lower()
         if "idw" in q_low and "archie" in t_low:
             continue
-        if raw_u and (w >= 300 or w == 0) and (h >= 300 or h == 0):
+        if raw_u and (w >= 280 or w == 0) and (h >= 280 or h == 0):
             clean_u, _, _ = raw_u.partition("/revision/")
             if clean_u not in seen_urls and not clean_u.lower().endswith(SKIP_EXTS):
                 seen_urls.add(clean_u)
                 results.append({
                     "title": title_str,
+                    "caption": "",
+                    "source_page": "",
                     "image": clean_u,
                     "url": f"https://{sub}.fandom.com/wiki/{title_str.replace(' ', '_')}",
                     "referer": f"https://{sub}.fandom.com/",
@@ -514,13 +812,9 @@ def _best_srcset_url(srcset: str) -> str:
     return best_u
 
 
-def _extract_html_image_urls(page_html: str, base_url: str) -> list[str]:
+def _extract_html_image_urls(page_html: str, base_url: str, container_selectors: tuple[str, ...] = ()) -> list[str]:
     soup = BeautifulSoup(page_html, "html.parser")
     for tag in soup(["script", "style", "iframe"]):
-        tag.decompose()
-
-    body_soup = BeautifulSoup(str(soup), "html.parser")
-    for tag in body_soup(["nav", "footer", "header", "aside"]):
         tag.decompose()
 
     def collect(root):
@@ -567,11 +861,494 @@ def _extract_html_image_urls(page_html: str, base_url: str) -> list[str]:
                 found.append(full_u)
         return found
 
+    for sel in container_selectors:
+        nodes = soup.select(sel)
+        if nodes:
+            found = []
+            seen = set()
+            for node in nodes:
+                for u in collect(node):
+                    if u not in seen:
+                        seen.add(u)
+                        found.append(u)
+            if len(found) >= 2:
+                return found
+
+    body_soup = BeautifulSoup(str(soup), "html.parser")
+    for tag in body_soup(["nav", "footer", "header", "aside"]):
+        tag.decompose()
+
     urls = collect(body_soup)
     if len(urls) < 2:
         urls = collect(soup)
     return urls
 
+
+# -------------------- FULL-ISSUE WESTERN COMIC HELPERS --------------------
+
+def _grabber_fetch_issue_pages(series: str, clean_issue: str) -> tuple[str, str, list[str], str]:
+    """Return (source_label, issue_url, page_urls, err_note) from grabber.zone."""
+    s_low = series.lower()
+    series_candidates: list[tuple[float, str, str]] = []
+
+    # Fast-path for main IDW Sonic series on Grabber Zone
+    if "sonic" in s_low and ("idw" in s_low or not any(k in s_low for k in ("archie", "fleetway", "universe", "scrapnik", "bad guys", "imposter", "tangle", "fang", "metal legion"))):
+        series_candidates.append((100.0, "IDW Sonic The Hedgehog", "https://grabber.zone/comics/sonic-idw/"))
+
+    try:
+        r = _get(
+            "https://grabber.zone/",
+            params={"s": series.strip(), "post_type": "wp-manga"},
+            headers={"Referer": "https://grabber.zone/"},
+            timeout=18,
+        )
+        if r.status_code == 200 and not _is_cf_blocked(r):
+            soup = BeautifulSoup(r.text, "html.parser")
+            tokens = _core_tokens(series)
+            seen_u = {u for _, _, u in series_candidates}
+            for a in soup.select(".post-title a, .tab-thumb a, h3 a, h4 a, a[href*='/comics/']"):
+                href = urljoin("https://grabber.zone/", a.get("href", ""))
+                # Series URLs have /comics/<slug>/ (not nested issue URLs)
+                if not re.fullmatch(r"https?://grabber\.zone/comics/[^/?#]+/?", href):
+                    continue
+                if href in seen_u:
+                    continue
+                t = " ".join(a.get_text(" ").split()).strip() or a.get("title", "").strip()
+                if not t:
+                    continue
+                t_low = t.lower()
+                sc = sum(4.0 for tok in tokens if _token_in_text(tok, t_low))
+                if "idw" in s_low and "idw" in t_low:
+                    sc += 8.0
+                if "archie" in s_low and "archie" in t_low:
+                    sc += 8.0
+                if "idw" in s_low and "archie" in t_low:
+                    sc -= 10.0
+                if "archie" in s_low and "idw" in t_low:
+                    sc -= 10.0
+                if sc > 0:
+                    seen_u.add(href)
+                    series_candidates.append((sc, t, href))
+    except Exception as e:
+        if not series_candidates:
+            return "", "", [], f"Grabber Zone search error: {e}"
+
+    if not series_candidates:
+        return "", "", [], f"No matching series found on grabber.zone for '{series}'."
+
+    series_candidates.sort(key=lambda x: x[0], reverse=True)
+
+    for _, s_title, s_url in series_candidates[:3]:
+        try:
+            sr = _get(s_url, headers={"Referer": "https://grabber.zone/"}, timeout=18)
+            if sr.status_code != 200 or _is_cf_blocked(sr):
+                continue
+            chapters = []
+            seen_ch = set()
+
+            def collect_chapters(html_text: str):
+                csoup = BeautifulSoup(html_text, "html.parser")
+                for a in csoup.select("li.wp-manga-chapter a, .listing-chapters_wrap a, a[href*='/comics/']"):
+                    ch_href = urljoin(s_url, a.get("href", ""))
+                    if not ch_href.startswith(s_url.rstrip("/") + "/"):
+                        continue
+                    if ch_href in seen_ch:
+                        continue
+                    ct = " ".join(a.get_text(" ").split()).strip()
+                    seen_ch.add(ch_href)
+                    chapters.append((ct, ch_href))
+
+            collect_chapters(sr.text)
+            if not chapters:
+                ajax_url = s_url.rstrip("/") + "/ajax/chapters/"
+                ar = _post(
+                    ajax_url,
+                    headers={"Referer": s_url, "X-Requested-With": "XMLHttpRequest"},
+                    timeout=15,
+                )
+                if ar.status_code == 200:
+                    collect_chapters(ar.text)
+
+            matched_url = ""
+            matched_title = ""
+            for ct, ch_href in chapters:
+                if _issue_matches(clean_issue, ct) or _issue_matches(clean_issue, ch_href.rstrip("/").rsplit("/", 1)[-1]):
+                    matched_url = ch_href
+                    matched_title = ct or f"{s_title} #{clean_issue}"
+                    break
+
+            if matched_url:
+                ir = _get(matched_url, headers={"Referer": s_url}, timeout=20)
+                if ir.status_code == 200 and not _is_cf_blocked(ir):
+                    pages = _extract_html_image_urls(
+                        ir.text,
+                        ir.url or matched_url,
+                        container_selectors=(".reading-content", ".read-container", ".page-break"),
+                    )
+                    if pages:
+                        return f"Grabber Zone ({matched_title})", matched_url, pages, ""
+        except Exception:
+            continue
+
+    return "", "", [], f"Could not find issue #{clean_issue} for '{series}' on grabber.zone."
+
+
+def _readallcomics_fetch_issue_pages(series: str, clean_issue: str) -> tuple[str, str, list[str], str]:
+    """Return (source_label, issue_url, page_urls, err_note) from readallcomics.com."""
+    tokens = _core_tokens(series)
+    s_low = series.lower()
+    category_urls: list[tuple[float, str, str]] = []
+    direct_issue_urls: list[tuple[float, str, str]] = []
+
+    def score_cat(title: str, href: str) -> float:
+        comb = f"{title} {href}".lower()
+        sc = sum(5.0 for tok in tokens if _token_in_text(tok, comb))
+        if "idw" in s_low and "archie" in comb:
+            sc -= 10.0
+        if "archie" in s_low and "idw" in comb:
+            sc -= 10.0
+        return sc
+
+    # 1. Direct ReadAllComics search (?story=...)
+    try:
+        r = _get(
+            "https://readallcomics.com/",
+            params={"story": series.strip(), "s": "", "type": "comic"},
+            headers={"Referer": "https://readallcomics.com/"},
+            timeout=18,
+        )
+        if r.status_code == 200 and not _is_cf_blocked(r):
+            soup = BeautifulSoup(r.text, "html.parser")
+            seen_u = set()
+            for a in soup.select("ul.list-story a, a[href*='/category/']"):
+                href = urljoin("https://readallcomics.com/", a.get("href", ""))
+                if "readallcomics.com/category/" not in href or href in seen_u:
+                    continue
+                t = " ".join(a.get_text(" ").split()).strip() or a.get("title", "").strip()
+                sc = score_cat(t, href)
+                if sc > 0:
+                    seen_u.add(href)
+                    category_urls.append((sc, t, href))
+    except Exception:
+        pass
+
+    # 2. Fallback via DDGS site:readallcomics.com if site search missed or got throttled
+    if not category_urls:
+        try:
+            hits = DDGS(timeout=15).text(
+                f'site:readallcomics.com {series.strip()} {clean_issue}',
+                max_results=10,
+            ) or []
+            seen_u = set()
+            for h in hits:
+                href = (h.get("href") or "").strip()
+                t = (h.get("title") or "").strip()
+                if "readallcomics.com/" not in href or href in seen_u:
+                    continue
+                seen_u.add(href)
+                if "/category/" in href:
+                    sc = score_cat(t, href)
+                    if sc > 0:
+                        category_urls.append((sc, t, href))
+                else:
+                    comb = f"{t} {href}".lower()
+                    if _issue_matches(clean_issue, comb):
+                        sc = score_cat(t, href)
+                        if sc > 0:
+                            direct_issue_urls.append((sc, t, href))
+        except Exception:
+            pass
+
+    category_urls.sort(key=lambda x: x[0], reverse=True)
+    direct_issue_urls.sort(key=lambda x: x[0], reverse=True)
+
+    # Check direct issue matches from DDGS first if strong
+    for _, ititle, iurl in direct_issue_urls[:2]:
+        try:
+            ir = _get(iurl, headers={"Referer": "https://readallcomics.com/"}, timeout=20)
+            if ir.status_code == 200 and not _is_cf_blocked(ir):
+                pages = _extract_html_image_urls(ir.text, ir.url or iurl, container_selectors=("center", ".entry-content", "article"))
+                if len(pages) >= 3:
+                    return f"ReadAllComics ({ititle})", iurl, pages, ""
+        except Exception:
+            continue
+
+    # Open top matching category pages and locate exact issue link
+    for _, ctitle, curl in category_urls[:3]:
+        try:
+            cr = _get(curl, headers={"Referer": "https://readallcomics.com/"}, timeout=18)
+            if cr.status_code != 200 or _is_cf_blocked(cr):
+                continue
+            csoup = BeautifulSoup(cr.text, "html.parser")
+            issue_candidates = []
+            seen_i = set()
+            for a in csoup.select("ul.list-story a, .list-story a, main a[href]"):
+                ihref = urljoin("https://readallcomics.com/", a.get("href", ""))
+                if (
+                    "readallcomics.com/" not in ihref
+                    or "/category/" in ihref
+                    or "/page/" in ihref
+                    or ihref.rstrip("/") == "https://readallcomics.com"
+                    or ihref in seen_i
+                ):
+                    continue
+                it = " ".join(a.get_text(" ").split()).strip() or a.get("title", "").strip()
+                if _issue_matches(clean_issue, it) or _issue_matches(clean_issue, ihref.rstrip("/").rsplit("/", 1)[-1]):
+                    seen_i.add(ihref)
+                    # Prefer regular single issues over annuals/TPBs unless user asked for one
+                    penalty = 0
+                    it_low = it.lower()
+                    if any(w in it_low for w in ("annual", "tpb", "omnibus", "vol.")) and not any(w in s_low for w in ("annual", "tpb", "omnibus")):
+                        penalty = -5
+                    issue_candidates.append((penalty, it, ihref))
+
+            issue_candidates.sort(key=lambda x: x[0], reverse=True)
+            for _, it, ihref in issue_candidates[:2]:
+                ir = _get(ihref, headers={"Referer": curl}, timeout=20)
+                if ir.status_code == 200 and not _is_cf_blocked(ir):
+                    pages = _extract_html_image_urls(ir.text, ir.url or ihref, container_selectors=("center", ".entry-content", "article"))
+                    if pages:
+                        return f"ReadAllComics ({it or ctitle})", ihref, pages, ""
+        except Exception:
+            continue
+
+    return "", "", [], f"Could not load '{series}' #{clean_issue} from readallcomics.com (missing or Cloudflare-challenged)."
+
+
+# -------------------- MULTI-SOURCE MANGA HELPERS --------------------
+
+def _mangadex_fetch_chapter_urls(title: str, clean_ch: str, lang: str) -> tuple[str, list[str], str]:
+    manga_qs = urlencode([
+        ("title", title.strip()),
+        ("limit", "10"),
+        ("order[relevance]", "desc"),
+        ("contentRating[]", "safe"),
+        ("contentRating[]", "suggestive"),
+        ("contentRating[]", "erotica"),
+    ])
+    m_resp = _get(f"https://api.mangadex.org/manga?{manga_qs}", headers=API_UA, impersonate=None, timeout=15)
+    m_data = _safe_json(m_resp, "MangaDex /manga")
+    candidates = m_data.get("data", [])
+    if not candidates:
+        return "", [], "not found on MangaDex"
+
+    scored = []
+    for m in candidates:
+        sc, disp = _score_manga_match(title, m)
+        scored.append((sc, disp, m))
+    scored.sort(key=lambda x: x[0], reverse=True)
+
+    best_score = scored[0][0]
+    if best_score < 0.70:
+        return "", [], "no close title match on MangaDex"
+
+    matched_only = [item for item in scored if item[0] >= max(0.70, best_score - 0.15)]
+    chosen_manga_title = matched_only[0][1]
+    chosen_chap = None
+    saw_external = False
+
+    for _, disp, m in matched_only:
+        ch_qs = urlencode([
+            ("manga", m.get("id")),
+            ("chapter", clean_ch),
+            ("translatedLanguage[]", lang),
+            ("limit", "20"),
+            ("order[readableAt]", "desc"),
+            ("contentRating[]", "safe"),
+            ("contentRating[]", "suggestive"),
+            ("contentRating[]", "erotica"),
+        ])
+        c_resp = _get(f"https://api.mangadex.org/chapter?{ch_qs}", headers=API_UA, impersonate=None, timeout=15)
+        c_data = _safe_json(c_resp, "MangaDex /chapter")
+        for ch in c_data.get("data", []):
+            attrs = ch.get("attributes", {})
+            if attrs.get("externalUrl"):
+                saw_external = True
+                continue
+            if attrs.get("pages", 0) > 0:
+                chosen_manga_title = disp
+                chosen_chap = ch
+                break
+        if chosen_chap:
+            break
+
+    if not chosen_chap:
+        reason = "external publisher links only" if saw_external else "chapter not hosted on MangaDex"
+        return "", [], reason
+
+    chap_id = chosen_chap["id"]
+    chap_title = chosen_chap.get("attributes", {}).get("title") or ""
+    ah_resp = _get(f"https://api.mangadex.org/at-home/server/{chap_id}", headers=API_UA, impersonate=None, timeout=15)
+    ah_data = _safe_json(ah_resp, "MangaDex /at-home")
+    base_url = ah_data.get("baseUrl", "").rstrip("/")
+    ch_obj = ah_data.get("chapter", {})
+    ch_hash = ch_obj.get("hash", "")
+    files = ch_obj.get("dataSaver") or ch_obj.get("data") or []
+    quality_path = "data-saver" if ch_obj.get("dataSaver") else "data"
+    if not base_url or not ch_hash or not files:
+        return "", [], "MangaDex@Home returned empty file list"
+
+    suffix = f" - {chap_title}" if chap_title else ""
+    urls = [f"{base_url}/{quality_path}/{ch_hash}/{f}" for f in files]
+    return f"{chosen_manga_title} Ch. {clean_ch}{suffix} [MangaDex]", urls, ""
+
+
+def _nyora_fetch_chapter_urls(title: str, clean_ch: str) -> tuple[str, list[str], str, str]:
+    """Use Nyora cloud helper (HTTP-only, no local JVM) to pull licensed/multi-source manga chapters."""
+    if nyora_sdk is None:
+        return "", [], "", "nyora package not installed"
+
+    last_err = "no matching Nyora source returned pages"
+    for endpoint in NYORA_ENDPOINTS:
+        try:
+            with nyora_sdk.Nyora(base_url=endpoint, timeout=22.0) as client:
+                groups = client.manga.global_search(title.strip())
+                scored_hits = []
+                for grp in groups or []:
+                    src = getattr(grp, "source", None)
+                    src_id = getattr(src, "id", "") or ""
+                    src_name = getattr(src, "name", src_id) or "Nyora"
+                    if "mangadex" in src_id.lower():
+                        continue
+                    for entry in getattr(grp, "entries", []) or []:
+                        etitle = getattr(entry, "title", "") or ""
+                        eurl = getattr(entry, "url", "") or ""
+                        sc = _title_similarity(title, etitle)
+                        if sc >= 0.72 and eurl:
+                            scored_hits.append((sc, src_id, src_name, etitle, eurl))
+
+                scored_hits.sort(key=lambda x: x[0], reverse=True)
+                for _, src_id, src_name, etitle, eurl in scored_hits[:4]:
+                    try:
+                        details = client.manga.details(src_id, eurl)
+                        chapters = getattr(details, "chapters", []) or []
+                        target_ch = None
+                        for ch in chapters:
+                            ch_num = getattr(ch, "number", None)
+                            ch_title = str(getattr(ch, "title", "") or "")
+                            if ch_num is not None:
+                                ch_num_str = str(int(ch_num)) if float(ch_num).is_integer() else str(ch_num)
+                                if ch_num_str == clean_ch:
+                                    target_ch = ch
+                                    break
+                            if _issue_matches(clean_ch, ch_title):
+                                target_ch = ch
+                                break
+                        if not target_ch:
+                            continue
+                        pages = client.manga.pages(
+                            src_id,
+                            getattr(target_ch, "url", ""),
+                            branch=getattr(target_ch, "branch", None),
+                        )
+                        urls = [getattr(p, "url", "") for p in (pages or []) if getattr(p, "url", "")]
+                        if urls:
+                            referer = ""
+                            first_p = pages[0]
+                            headers_attr = getattr(first_p, "headers", None)
+                            if isinstance(headers_attr, dict):
+                                referer = headers_attr.get("Referer") or headers_attr.get("referer") or ""
+                            return f"{etitle} Ch. {clean_ch} [Nyora/{src_name}]", urls, referer, ""
+                    except Exception:
+                        continue
+        except Exception as e:
+            last_err = f"Nyora ({endpoint}): {e}"
+            continue
+
+    return "", [], "", last_err
+
+
+def _weebcentral_fetch_chapter_urls(title: str, clean_ch: str) -> tuple[str, list[str], str, str]:
+    """Pure-Python WeebCentral fallback for licensed manga (Shonen Jump, Viz, Kodansha, etc.)."""
+    base = "https://weebcentral.com"
+    try:
+        sr = _get(
+            f"{base}/search/data",
+            params={
+                "text": title.strip(),
+                "sort": "Best Match",
+                "order": "Descending",
+                "official": "Any",
+                "anime": "Any",
+                "adult": "Any",
+                "display_mode": "Full Display",
+            },
+            headers={"Referer": f"{base}/search", "HX-Request": "true"},
+            timeout=18,
+        )
+        if sr.status_code != 200 or _is_cf_blocked(sr):
+            return "", [], "", f"WeebCentral search returned HTTP {sr.status_code}"
+
+        soup = BeautifulSoup(sr.text, "html.parser")
+        candidates = []
+        seen_ids = set()
+        for a in soup.select("a[href*='/series/']"):
+            href = urljoin(base, a.get("href", ""))
+            m = re.search(r"/series/([^/?#]+)", href)
+            if not m:
+                continue
+            sid = m.group(1)
+            if sid in seen_ids:
+                continue
+            t = " ".join(a.get_text(" ").split()).strip()
+            if not t:
+                img = a.find("img")
+                if img and img.get("alt"):
+                    t = re.sub(r"\s*cover$", "", img["alt"].strip(), flags=re.I)
+            if not t:
+                continue
+            sc = _title_similarity(title, t)
+            if sc >= 0.72:
+                seen_ids.add(sid)
+                candidates.append((sc, sid, t, href))
+
+        if not candidates:
+            return "", [], "", f"No close title match on WeebCentral for '{title}'"
+
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        for _, sid, mtitle, murl in candidates[:2]:
+            cr = _get(
+                f"{base}/series/{sid}/full-chapter-list",
+                headers={"Referer": murl, "HX-Request": "true"},
+                timeout=18,
+            )
+            if cr.status_code != 200 or _is_cf_blocked(cr):
+                continue
+            csoup = BeautifulSoup(cr.text, "html.parser")
+            chap_id = ""
+            chap_label = ""
+            for a in csoup.select("a[href*='/chapters/']"):
+                ch_href = urljoin(base, a.get("href", ""))
+                cm = re.search(r"/chapters/([^/?#]+)", ch_href)
+                if not cm:
+                    continue
+                ct = " ".join(a.get_text(" ").split()).strip()
+                if _issue_matches(clean_ch, ct):
+                    chap_id = cm.group(1)
+                    chap_label = ct
+                    break
+            if not chap_id:
+                continue
+
+            ir = _get(
+                f"{base}/chapters/{chap_id}/images",
+                params={"is_prev": "False", "current_page": "1", "reading_style": "long_strip"},
+                headers={"Referer": f"{base}/chapters/{chap_id}", "HX-Request": "true"},
+                timeout=18,
+            )
+            if ir.status_code != 200 or _is_cf_blocked(ir):
+                continue
+            urls = _extract_html_image_urls(ir.text, f"{base}/chapters/{chap_id}")
+            if urls:
+                label = chap_label or f"Ch. {clean_ch}"
+                return f"{mtitle} ({label}) [WeebCentral]", urls, f"{base}/chapters/{chap_id}", ""
+    except Exception as e:
+        return "", [], "", f"WeebCentral error: {e}"
+
+    return "", [], "", f"Ch. {clean_ch} not found on WeebCentral for '{title}'"
+
+
+# -------------------- MCP TOOLS --------------------
 
 @mcp.tool()
 def search_wiki(wiki: str, query: str, limit: int = 10) -> dict:
@@ -671,8 +1448,8 @@ def search_any_mediawiki(base_url: str, query: str = "", title: str = "") -> dic
 
 
 @mcp.tool()
-def fetch_stealth_page(url: str) -> str:
-    """Bypass anti-bot protections using Chrome TLS impersonation, Reddit JSON API, and Wayback fallback to extract page TEXT."""
+def fetch_webpage(url: str) -> str:
+    """Fetch clean readable text from a public webpage URL, with Reddit JSON and Internet Archive Wayback Machine fallback."""
     target = url.strip()
     if "reddit.com" in target:
         parsed = urlparse(target)
@@ -718,22 +1495,61 @@ def fetch_stealth_page(url: str) -> str:
     except Exception:
         pass
 
-    return f"Target site blocked datacenter IP and no Wayback snapshot is cached for {target}."
+    return f"Could not retrieve {target} directly and no Wayback Machine snapshot is cached."
 
 
 @mcp.tool()
-def fetch_wiki_images(wiki: str, query: str, index: int = 0) -> list:
-    """Search a Fandom wiki for official character renders, covers, or panels and return the image visually."""
+def fetch_wiki_images(
+    wiki: str,
+    query: str = "",
+    index: int = 0,
+    count: int = 1,
+    filename: str = "",
+) -> list:
+    """Search a Fandom wiki for official character renders, covers, or images and display them visually (ranked by filename relevance). Pass exact `filename` (e.g. 'IDW36Shadow&Rouge.jpg') to fetch a specific file directly, or browse results with `index` and `count` (1-3)."""
     sub = _clean_wiki(wiki)
-    url = f"https://{sub}.fandom.com/api.php"
+    api = f"https://{sub}.fandom.com/api.php"
+    num = min(max(1, count), 3)
+
+    if filename.strip():
+        fn = filename.strip()
+        if not fn.lower().startswith("file:"):
+            fn = f"File:{fn}"
+        resp = _get(
+            api,
+            params={
+                "action": "query",
+                "titles": fn,
+                "prop": "imageinfo",
+                "iiprop": "url",
+                "format": "json",
+            },
+        )
+        data = _safe_json(resp, f"{sub}.fandom.com")
+        if "error" in data:
+            return [data["error"]]
+        for p in data.get("query", {}).get("pages", {}).values():
+            raw_u = next(iter(p.get("imageinfo", [])), {}).get("url", "")
+            if raw_u:
+                clean_u, _, _ = raw_u.partition("/revision/")
+                img = _download_image(
+                    clean_u,
+                    headers={"Referer": f"https://{sub}.fandom.com/", "Accept": "image/*,*/*"},
+                    max_dim=1400,
+                )
+                if img:
+                    return [f"Fetched {p.get('title', fn)} from {sub}.fandom.com: {clean_u}", img]
+                return [f"Found {clean_u} on {sub}.fandom.com, but image download failed."]
+        return [f"File '{filename}' not found on {sub}.fandom.com."]
+
     resp = _get(
-        url,
+        api,
         params={
             "action": "query",
             "generator": "search",
             "gsrsearch": f"File:{query}",
             "gsrnamespace": 6,
-            "gsrlimit": 10,
+            "gsrlimit": 15,
             "prop": "imageinfo",
             "iiprop": "url",
             "format": "json",
@@ -743,32 +1559,51 @@ def fetch_wiki_images(wiki: str, query: str, index: int = 0) -> list:
     if "error" in data:
         return [data["error"]]
 
-    urls = []
+    tokens = _core_tokens(query)
+    raw_items = []
     for p in data.get("query", {}).get("pages", {}).values():
         first_ii = next(iter(p.get("imageinfo", [])), {})
         raw_u = first_ii.get("url", "")
         if raw_u:
             clean_u, _, _ = raw_u.partition("/revision/")
             if not clean_u.lower().endswith(SKIP_EXTS):
-                urls.append(clean_u)
+                t = p.get("title", "File:Unknown")
+                t_low = t.lower()
+                tok_score = sum((6 if tok.isdigit() else 4) for tok in tokens if _token_in_text(tok, t_low))
+                mw_rank = int(p.get("index", 999))
+                raw_items.append((tok_score, -mw_rank, t, clean_u))
 
-    if not urls:
+    if not raw_items:
         return [f"No raster wiki images found for '{query}' on {sub}.fandom.com"]
 
-    start = min(max(0, index), len(urls) - 1)
-    ordered = urls[start:] + urls[:start]
-    for pick in ordered:
+    raw_items.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    items = [(t, u) for _, _, t, u in raw_items]
+
+    start = min(max(0, index), len(items) - 1)
+    images = []
+    shown = []
+    for idx in range(start, len(items)):
+        t, u = items[idx]
         img = _download_image(
-            pick,
+            u,
             headers={"Referer": f"https://{sub}.fandom.com/", "Accept": "image/*,*/*"},
+            max_dim=1400,
         )
         if img:
-            return [
-                f"Found {len(urls)} wiki images on {sub}.fandom.com. Showing: {pick}\nAll URLs: " + ", ".join(urls),
-                img,
-            ]
+            images.append(img)
+            shown.append(f"[{idx}] {t}")
+            if len(images) >= num:
+                break
 
-    return ["Wiki blocked image download. URLs: " + ", ".join(urls)]
+    listing = "\n".join(f"[{i}] {t} -> {u}" for i, (t, u) in enumerate(items[:10]))
+    if not images:
+        return [f"Wiki blocked image download. Ranked files:\n{listing}"]
+
+    header = (
+        f"Found {len(items)} wiki images on {sub}.fandom.com. Showing: {', '.join(shown)}\n"
+        f"Ranked files (pass index=N or filename='...' to pick any):\n{listing}"
+    )
+    return [header, *images]
 
 
 @mcp.tool()
@@ -839,6 +1674,64 @@ def search_reference_images(query: str, index: int = 0) -> list:
 
 
 @mcp.tool()
+def read_comic_issue(
+    series: str,
+    issue: str,
+    page_start: int = 1,
+    count: int = 4,
+    source: str = "auto",
+) -> list:
+    """Read FULL consecutive pages of a Western comic book issue directly from actual comic reader sites (Grabber Zone for Sonic IDW/Archie/tie-ins; ReadAllComics for Marvel, DC, Image/Invincible, Star Wars, etc.). Use this instead of wiki searches whenever you need real sequential comic pages, dialogue, and character dynamics. Paginate with `page_start` (max 5 pages per call). `source` can be 'auto', 'grabber', or 'readallcomics'."""
+    clean_num = _clean_issue_num(issue)
+    num = min(max(1, count), 5)
+    src = source.strip().lower() or "auto"
+    s_low = series.lower()
+
+    if src == "grabber":
+        order = ["grabber"]
+    elif src == "readallcomics":
+        order = ["readallcomics"]
+    else:
+        order = ["grabber", "readallcomics"] if "sonic" in s_low else ["readallcomics", "grabber"]
+
+    errors = []
+    for backend in order:
+        if backend == "grabber":
+            label, issue_url, page_urls, err = _grabber_fetch_issue_pages(series, clean_num)
+        else:
+            label, issue_url, page_urls, err = _readallcomics_fetch_issue_pages(series, clean_num)
+
+        if page_urls:
+            images, loaded, next_idx = _download_page_batch(
+                page_urls,
+                page_start=page_start,
+                count=num,
+                referer=issue_url,
+                min_dim=280,
+            )
+            if images:
+                total = len(page_urls)
+                next_hint = (
+                    f" Call again with page_start={next_idx + 1} for the next pages."
+                    if next_idx < total
+                    else " (End of issue.)"
+                )
+                header = (
+                    f"{label} | Source: {issue_url}\n"
+                    f"Showing page(s) {', '.join(loaded)} of {total}.{next_hint}"
+                )
+                return [header, *images]
+            errors.append(f"{label} found {len(page_urls)} pages at {issue_url} but image download failed")
+        elif err:
+            errors.append(err)
+
+    return [
+        f"Could not read '{series}' #{clean_num} directly ({'; '.join(errors)}). "
+        f"If you find a direct reader URL via web search, pass it to fetch_page_images."
+    ]
+
+
+@mcp.tool()
 def fetch_manga_chapter_pages(
     title: str,
     chapter: str,
@@ -846,224 +1739,76 @@ def fetch_manga_chapter_pages(
     count: int = 4,
     language: str = "en",
 ) -> list:
-    """Read consecutive manga pages directly from a specific chapter via MangaDex so you can inspect panels, dialogue, and character dynamics first-hand. Uses strict title matching to avoid wrong series. Paginate with page_start (max 5 pages per call; Chapter 1 / volume rips often have 1-3 cover/credit pages at the start)."""
-    clean_ch = re.sub(r"^(ch(?:apter)?\.?\s*|#)", "", str(chapter).strip(), flags=re.I)
-    if clean_ch.isdigit():
-        clean_ch = str(int(clean_ch))
+    """Read FULL consecutive manga pages directly from a specific chapter using a 3-tier multi-source engine (MangaDex -> Nyora Cloud -> WeebCentral) covering both scanlations and licensed Shonen Jump/Viz/Webtoon titles. Uses strict title matching to avoid wrong series. Paginate with `page_start` (max 5 pages per call; Chapter 1 / volume rips often have 1-3 cover/credit pages at the start)."""
+    clean_ch = _clean_issue_num(chapter)
     lang = language.strip().lower() or "en"
     num = min(max(1, count), 5)
+    notes = []
 
-    manga_qs = urlencode([
-        ("title", title.strip()),
-        ("limit", "10"),
-        ("order[relevance]", "desc"),
-        ("contentRating[]", "safe"),
-        ("contentRating[]", "suggestive"),
-        ("contentRating[]", "erotica"),
-    ])
-    m_resp = _get(f"https://api.mangadex.org/manga?{manga_qs}", headers=API_UA, impersonate=None, timeout=15)
-    m_data = _safe_json(m_resp, "MangaDex /manga")
-    candidates = m_data.get("data", [])
-    if not candidates:
-        return [f"No manga found on MangaDex for '{title}'. Try find_comic_panels or fetch_page_images instead."]
+    # Tier 1: MangaDex
+    md_label, md_urls, md_err = _mangadex_fetch_chapter_urls(title, clean_ch, lang)
+    if md_urls:
+        images, loaded, next_idx = _download_page_batch(
+            md_urls,
+            page_start=page_start,
+            count=num,
+            impersonate=None,
+            min_dim=200,
+            extra_headers=API_UA,
+        )
+        if images:
+            total = len(md_urls)
+            next_hint = f" Call again with page_start={next_idx + 1} for the next pages." if next_idx < total else " (End of chapter.)"
+            return [f"{md_label} | Showing page(s) {', '.join(loaded)} of {total}.{next_hint}", *images]
+        notes.append("MangaDex page download failed")
+    elif md_err:
+        notes.append(f"MangaDex: {md_err}")
 
-    scored = []
-    for m in candidates:
-        sc, disp = _score_manga_match(title, m)
-        scored.append((sc, disp, m))
-    scored.sort(key=lambda x: x[0], reverse=True)
+    # Tier 2: Nyora Cloud (HTTP-only multi-source engine, EN/licensed catalog)
+    ny_label, ny_urls, ny_ref, ny_err = _nyora_fetch_chapter_urls(title, clean_ch)
+    if ny_urls:
+        images, loaded, next_idx = _download_page_batch(
+            ny_urls,
+            page_start=page_start,
+            count=num,
+            referer=ny_ref,
+            min_dim=200,
+        )
+        if images:
+            total = len(ny_urls)
+            next_hint = f" Call again with page_start={next_idx + 1} for the next pages." if next_idx < total else " (End of chapter.)"
+            return [f"{ny_label} | Showing page(s) {', '.join(loaded)} of {total}.{next_hint}", *images]
+        notes.append("Nyora found pages but image download failed")
+    elif ny_err:
+        notes.append(f"Nyora: {ny_err}")
 
-    best_score = scored[0][0]
-    if best_score < 0.70:
-        close = ", ".join(f"'{d}'" for _, d, _ in scored[:3])
-        return [
-            f"No close title match on MangaDex for '{title}' (closest results were: {close}). "
-            f"Refusing to pull an unrelated series. Try the exact official/Japanese title, or find a chapter URL via web search and pass it to fetch_page_images."
-        ]
+    # Tier 3: WeebCentral pure-Python fallback
+    wc_label, wc_urls, wc_ref, wc_err = _weebcentral_fetch_chapter_urls(title, clean_ch)
+    if wc_urls:
+        images, loaded, next_idx = _download_page_batch(
+            wc_urls,
+            page_start=page_start,
+            count=num,
+            referer=wc_ref,
+            min_dim=200,
+        )
+        if images:
+            total = len(wc_urls)
+            next_hint = f" Call again with page_start={next_idx + 1} for the next pages." if next_idx < total else " (End of chapter.)"
+            return [f"{wc_label} | Showing page(s) {', '.join(loaded)} of {total}.{next_hint}", *images]
+        notes.append("WeebCentral found pages but image download failed")
+    elif wc_err:
+        notes.append(f"WeebCentral: {wc_err}")
 
-    matched_only = [item for item in scored if item[0] >= max(0.70, best_score - 0.15)]
-
-    chosen_manga_title = matched_only[0][1]
-    chosen_chap = None
-    saw_external = False
-
-    for _, disp, m in matched_only:
-        ch_qs = urlencode([
-            ("manga", m.get("id")),
-            ("chapter", clean_ch),
-            ("translatedLanguage[]", lang),
-            ("limit", "20"),
-            ("order[readableAt]", "desc"),
-            ("contentRating[]", "safe"),
-            ("contentRating[]", "suggestive"),
-            ("contentRating[]", "erotica"),
-        ])
-        c_resp = _get(f"https://api.mangadex.org/chapter?{ch_qs}", headers=API_UA, impersonate=None, timeout=15)
-        c_data = _safe_json(c_resp, "MangaDex /chapter")
-        for ch in c_data.get("data", []):
-            attrs = ch.get("attributes", {})
-            if attrs.get("externalUrl"):
-                saw_external = True
-                continue
-            if attrs.get("pages", 0) > 0:
-                chosen_manga_title = disp
-                chosen_chap = ch
-                break
-        if chosen_chap:
-            break
-
-    if not chosen_chap:
-        reason = "only external publisher links exist (e.g. MangaPlus/Viz/Webtoon)" if saw_external else "chapter is not hosted directly on MangaDex"
-        return [
-            f"Matched '{chosen_manga_title}' on MangaDex, but Ch. {clean_ch} ({lang}) could not be loaded ({reason}). "
-            f"Find a chapter/issue URL via web search and pass it to fetch_page_images, or use find_comic_panels."
-        ]
-
-    chap_id = chosen_chap["id"]
-    chap_title = chosen_chap.get("attributes", {}).get("title") or ""
-    ah_resp = _get(f"https://api.mangadex.org/at-home/server/{chap_id}", headers=API_UA, impersonate=None, timeout=15)
-    ah_data = _safe_json(ah_resp, "MangaDex /at-home")
-    base_url = ah_data.get("baseUrl", "").rstrip("/")
-    ch_obj = ah_data.get("chapter", {})
-    ch_hash = ch_obj.get("hash", "")
-    files = ch_obj.get("dataSaver") or ch_obj.get("data") or []
-    quality_path = "data-saver" if ch_obj.get("dataSaver") else "data"
-
-    if not base_url or not ch_hash or not files:
-        return [f"MangaDex returned no page files for '{chosen_manga_title}' Ch. {clean_ch}. Try fetch_page_images."]
-
-    total = len(files)
-    start_idx = min(max(0, page_start - 1), total - 1)
-    end_idx = min(start_idx + num, total)
-
-    images = []
-    loaded_nums = []
-    for i in range(start_idx, end_idx):
-        page_url = f"{base_url}/{quality_path}/{ch_hash}/{files[i]}"
-        img = _download_image(page_url, headers=API_UA, max_dim=1400, impersonate=None, timeout=20)
-        if img:
-            images.append(img)
-            loaded_nums.append(str(i + 1))
-
-    if not images:
-        return [f"Failed to download pages from MangaDex@Home for '{chosen_manga_title}' Ch. {clean_ch}. Retry or use fetch_page_images."]
-
-    title_suffix = f" - {chap_title}" if chap_title else ""
-    next_hint = (
-        f" Call again with page_start={end_idx + 1} for the next pages."
-        if end_idx < total
-        else " (End of chapter.)"
-    )
-    header = (
-        f"{chosen_manga_title} Ch. {clean_ch}{title_suffix} | "
-        f"Showing page(s) {', '.join(loaded_nums)} of {total}.{next_hint}"
-    )
-    return [header, *images]
-
-
-@mcp.tool()
-def search_batcave_comics(query: str, issue: str = "") -> dict:
-    """Search BatCave.biz for Western comic series (IDW, Marvel, DC, Image, etc.) and locate exact issue reader URLs (/reader/{comic_id}/{chapter_id}) to pass into fetch_page_images."""
-    q = query.strip()
-    search_url = f"https://batcave.biz/search/{quote(q)}/"
-    bat_headers = {**MOBILE_UA, "Referer": "https://batcave.biz/"}
-    try:
-        r = _get(search_url, headers=bat_headers, timeout=20)
-    except Exception as e:
-        return {"error": f"Failed to reach batcave.biz: {e}"}
-
-    if _is_cf_blocked(r):
-        return {
-            "error": (
-                f"batcave.biz blocked Render's datacenter IP (HTTP {r.status_code} / Cloudflare challenge). "
-                "Use web search to find a Grabber Zone, ReadAllComics, Reddit, or Fandom gallery URL and pass it to fetch_page_images."
-            )
-        }
-
-    soup = BeautifulSoup(r.text, "html.parser")
-    series_list = []
-    seen = set()
-    for a in soup.find_all("a", href=True):
-        href = urljoin("https://batcave.biz/", a["href"])
-        if re.search(r"batcave\.biz/\d+-[^/?#]+\.html$", href):
-            title = " ".join(a.get_text(" ").split()).strip()
-            if not title:
-                img = a.find("img")
-                if img and img.get("alt"):
-                    title = img["alt"].strip()
-            if href not in seen and title:
-                seen.add(href)
-                series_list.append({"title": title, "url": href})
-
-    if not series_list:
-        return {
-            "query": q,
-            "series": [],
-            "note": f"No BatCave series links parsed from {search_url} (HTTP {r.status_code}). Try a shorter title like 'Sonic the Hedgehog'.",
-        }
-
-    tokens = _core_tokens(q)
-    series_list.sort(
-        key=lambda s: sum(1 for tok in tokens if _token_in_text(tok, s["title"].lower())),
-        reverse=True,
-    )
-
-    result = {"query": q, "series": series_list[:8]}
-
-    # Inspect the top matching series page to pull direct /reader/ links
-    top_url = series_list[0]["url"]
-    try:
-        sr = _get(top_url, headers=bat_headers, timeout=20)
-        if sr.status_code == 200 and not _is_cf_blocked(sr):
-            chapters = []
-            data_obj = _extract_batcave_data(sr.text)
-            news_id = data_obj.get("news_id")
-            if not news_id:
-                m_id = re.search(r"batcave\.biz/(\d+)-", top_url)
-                news_id = m_id.group(1) if m_id else ""
-
-            for ch in data_obj.get("chapters") or []:
-                cid = ch.get("id")
-                ctitle = ch.get("title") or f"Issue {ch.get('posi', '')}"
-                if cid and news_id:
-                    chapters.append({
-                        "title": str(ctitle).strip(),
-                        "reader_url": f"https://batcave.biz/reader/{news_id}/{cid}",
-                    })
-
-            if not chapters:
-                ssoup = BeautifulSoup(sr.text, "html.parser")
-                seen_ch = set()
-                for a in ssoup.find_all("a", href=True):
-                    ch_href = urljoin("https://batcave.biz/", a["href"])
-                    if re.search(r"/reader/\d+/\d+", ch_href) and ch_href not in seen_ch:
-                        seen_ch.add(ch_href)
-                        ctitle = " ".join(a.get_text(" ").split()).strip() or ch_href.rsplit("/", 1)[-1]
-                        chapters.append({"title": ctitle, "reader_url": ch_href})
-
-            result["top_series"] = series_list[0]["title"]
-            result["total_issues_found"] = len(chapters)
-
-            if issue.strip() and chapters:
-                clean_num = re.sub(r"^(issue|ch(?:apter)?\.?|#|\s)+", "", issue.strip(), flags=re.I)
-                matched = [
-                    c for c in chapters
-                    if _token_in_text(clean_num.lower(), c["title"].lower())
-                ]
-                result["matched_issues"] = matched[:10]
-                if not matched:
-                    result["sample_issues"] = chapters[:10]
-            else:
-                result["sample_issues"] = chapters[:12]
-    except Exception as e:
-        result["series_fetch_warning"] = str(e)
-
-    return result
+    return [
+        f"Could not load '{title}' Ch. {clean_ch} across MangaDex, Nyora, or WeebCentral ({'; '.join(notes)}). "
+        f"Try the official Japanese/English title, or find a chapter URL via web search and pass it to fetch_page_images."
+    ]
 
 
 @mcp.tool()
 def fetch_page_images(url: str, page_start: int = 1, count: int = 4) -> list:
-    """Extract and visually display consecutive comic/manga pages or panel galleries directly from ANY webpage URL (BatCave.biz reader URLs, Comix.to chapter URLs, Grabber Zone, ReadAllComics, Reddit panel posts/galleries, Fandom wiki issue pages, etc.). Best combo: find the exact comic issue URL via search_batcave_comics or web search, then pass it here to read the pages in order."""
+    """Extract and visually display consecutive comic/manga pages or panel galleries directly from a webpage URL (Grabber Zone, ReadAllComics, WeebCentral, Reddit panel posts/galleries, Fandom wiki issue pages, etc.)."""
     target = url.strip()
     num = min(max(1, count), 5)
     parsed = urlparse(target)
@@ -1073,7 +1818,6 @@ def fetch_page_images(url: str, page_start: int = 1, count: int = 4) -> list:
     source_kind = host or "webpage"
     use_mobile = "batcave.biz" in host
 
-    # 1. Reddit post / gallery JSON
     if "reddit.com" in host:
         path = parsed.path.rstrip("/")
         if not path.endswith(".json"):
@@ -1105,7 +1849,6 @@ def fetch_page_images(url: str, page_start: int = 1, count: int = 4) -> list:
         except Exception:
             pass
 
-    # 2. Fandom wiki page / gallery URL
     elif host.endswith(".fandom.com") and "/wiki/" in parsed.path:
         sub = host.split(".")[0]
         raw_title = unquote(parsed.path.split("/wiki/", 1)[1]).split("#")[0].replace("_", " ").strip()
@@ -1114,11 +1857,9 @@ def fetch_page_images(url: str, page_start: int = 1, count: int = 4) -> list:
         referer = f"https://{sub}.fandom.com/"
         source_kind = f"{sub}.fandom.com ({raw_title})"
 
-    # 3. Direct image URL
     elif parsed.path.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".avif")):
         urls = [target]
 
-    # 4. BatCave / Comix / Generic comic & manga reader pages
     if not urls:
         req_headers = dict(MOBILE_UA if use_mobile else UA)
         if "batcave.biz" in host:
@@ -1132,13 +1873,17 @@ def fetch_page_images(url: str, page_start: int = 1, count: int = 4) -> list:
             r = _get(target, headers=req_headers, timeout=20)
             if _is_cf_blocked(r) or r.status_code != 200:
                 return [
-                    f"Could not load {target} (HTTP {r.status_code} or Cloudflare anti-bot block on Render's datacenter IP). "
-                    "Try a different reader mirror, Reddit post, or wiki gallery URL."
+                    f"Could not load {target} (HTTP {r.status_code} or Cloudflare block on server IP). "
+                    "Try read_comic_issue, fetch_manga_chapter_pages, or a non-Cloudflare URL."
                 ]
-            # First check JS/JSON embedded reader arrays (BatCave window.__DATA__, Comix __next_f, etc.)
+            selectors = ()
+            if "grabber.zone" in host:
+                selectors = (".reading-content", ".read-container", ".page-break")
+            elif "readallcomics.com" in host:
+                selectors = ("center", ".entry-content", "article")
             script_urls = _extract_script_image_urls(r.text, r.url or target)
-            html_urls = _extract_html_image_urls(r.text, r.url or target)
-            if "batcave.biz" in host or len(script_urls) >= 3:
+            html_urls = _extract_html_image_urls(r.text, r.url or target, container_selectors=selectors)
+            if "batcave.biz" in host or (not selectors and len(script_urls) >= 3 and len(html_urls) < 3):
                 urls = script_urls or html_urls
             else:
                 urls = html_urls or script_urls
@@ -1146,55 +1891,25 @@ def fetch_page_images(url: str, page_start: int = 1, count: int = 4) -> list:
             return [f"Failed to fetch {target}: {e}"]
 
     if not urls:
-        extra = (
-            " (Note: comix.to loads chapter pages through an encrypted JS API that requires a full headless browser; try fetch_manga_chapter_pages or a non-encrypted reader URL.)"
-            if "comix.to" in host
-            else " The site may load pages dynamically via JavaScript—try a different reader URL or Reddit/wiki link."
-        )
-        return [f"No comic/gallery images found on {target}.{extra}"]
+        return [f"No comic/gallery images found on {target}. Try read_comic_issue or fetch_manga_chapter_pages instead."]
 
-    total = len(urls)
-    start_idx = min(max(0, page_start - 1), total - 1)
-    images = []
-    loaded_slots = []
-    next_idx = start_idx
-    attempts = 0
-    img_headers = {**(MOBILE_UA if use_mobile else UA), "Referer": referer, "Accept": "image/webp,image/apng,image/*,*/*"}
-
-    for idx in range(start_idx, total):
-        next_idx = idx + 1
-        attempts += 1
-        img = _download_image(
-            urls[idx],
-            headers=img_headers,
-            max_dim=1400,
-            min_dim=280,
-            reject_banners=True,
-            timeout=15,
-        )
-        if img:
-            images.append(img)
-            loaded_slots.append(str(idx + 1))
-            if len(images) >= num:
-                break
-        if attempts >= 20:
-            break
+    images, loaded, next_idx = _download_page_batch(
+        urls,
+        page_start=page_start,
+        count=num,
+        referer=referer,
+        min_dim=280,
+        extra_headers=(MOBILE_UA if use_mobile else UA),
+    )
 
     if not images:
         return [
-            f"Found {total} image URLs on {source_kind}, but none downloaded cleanly as full panels "
-            f"(host may block datacenter IPs or serve AVIF without pillow-avif-plugin). Sample URLs: " + ", ".join(urls[:5])
+            f"Found {len(urls)} image URLs on {source_kind}, but none downloaded cleanly as full panels. Sample URLs: " + ", ".join(urls[:5])
         ]
 
-    next_hint = (
-        f" Call again with page_start={next_idx + 1} for the next pages."
-        if next_idx < total
-        else " (Reached end of extracted images.)"
-    )
-    header = (
-        f"Extracted from {source_kind} ({total} candidate images) | "
-        f"Showing item(s) {', '.join(loaded_slots)}.{next_hint}"
-    )
+    total = len(urls)
+    next_hint = f" Call again with page_start={next_idx + 1} for the next pages." if next_idx < total else " (Reached end of extracted images.)"
+    header = f"Extracted from {source_kind} ({total} candidate images) | Showing item(s) {', '.join(loaded)}.{next_hint}"
     return [header, *images]
 
 
@@ -1206,7 +1921,7 @@ def find_comic_panels(
     wiki: str = "",
     page_title: str = "",
 ) -> list:
-    """Find specific manga or Western comic book panels/pages visually. For full consecutive issue pages from a real comic site, prefer search_batcave_comics + fetch_page_images, or find a reader/Reddit URL via web search and call fetch_page_images. When targeting a Fandom wiki, pass `wiki` (e.g. 'sonic') and optionally the exact `page_title` (e.g. 'Sonic the Hedgehog Issue 36 (IDW)') to avoid cross-matching Archie/game pages."""
+    """Secondary panel search for single loose panels via web search or Fandom galleries. For full consecutive comic issues or manga chapters, ALWAYS prefer read_comic_issue or fetch_manga_chapter_pages instead."""
     num = min(max(1, count), 3)
     candidates = []
     mode_label = "web panel search"
@@ -1218,7 +1933,7 @@ def find_comic_panels(
         mode_label = (
             f"{_clean_wiki(wiki)}.fandom.com ({page_title})"
             if page_title.strip()
-            else f"{_clean_wiki(wiki)}.fandom.com issue/gallery panels"
+            else f"{_clean_wiki(wiki)}.fandom.com caption-matched panels"
         )
     else:
         tokens = _core_tokens(q_clean)
@@ -1243,8 +1958,8 @@ def find_comic_panels(
 
     if not candidates:
         return [
-            f"No high-confidence comic/manga panels matched '{query}'. "
-            f"Best move: use search_batcave_comics, or find a comic reader / Reddit / wiki URL via web search and pass it to fetch_page_images."
+            f"No high-confidence panels matched '{query}'. "
+            f"Use read_comic_issue for Western comics or fetch_manga_chapter_pages for manga."
         ]
 
     start = min(max(0, index), len(candidates) - 1)
@@ -1276,8 +1991,9 @@ def find_comic_panels(
             used_url = item["thumbnail"]
         if img:
             images.append(img)
+            cap = f" — {item['caption']}" if item.get("caption") else ""
             shown_meta.append(
-                f"[{idx}] {item.get('title', 'Untitled')} | source: {item.get('url', used_url)}"
+                f"[{idx}] {item.get('title', 'Untitled')}{cap} | source: {item.get('url', used_url)}"
             )
             if len(images) >= num:
                 break
@@ -1286,9 +2002,20 @@ def find_comic_panels(
         urls = [r.get("image", "") for r in candidates[:6] if r.get("image")]
         return [f"Found panel matches for '{query}' but image downloads were blocked. URLs: " + ", ".join(urls)]
 
+    upcoming = []
+    for j in range(next_idx, min(len(candidates), next_idx + 6)):
+        c = candidates[j]
+        cap = f" — {c['caption']}" if c.get("caption") else ""
+        upcoming.append(f"[{j}] {c.get('title', 'Untitled')}{cap}")
+
     remaining = len(candidates) - next_idx
-    nav_hint = f" Call again with index={next_idx} to browse more ({remaining} left)." if remaining > 0 else ""
-    header = f"Panel matches for '{query}' via {mode_label} (showing {len(images)}):{nav_hint}\n" + "\n".join(shown_meta)
+    nav_hint = f" Call again with index=N to jump directly ({remaining} left)." if remaining > 0 else ""
+    extra = ("\nNext ranked panels:\n" + "\n".join(upcoming)) if upcoming else ""
+    header = (
+        f"Panel matches for '{query}' via {mode_label} (showing {len(images)}):{nav_hint}\n"
+        + "\n".join(shown_meta)
+        + extra
+    )
     return [header, *images]
 
 
