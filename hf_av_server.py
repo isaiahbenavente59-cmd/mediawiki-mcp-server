@@ -8,11 +8,14 @@ from mcp.server.transport_security import TransportSecuritySettings
 SERVER_INSTRUCTIONS = (
     "LOW-TOKEN AUDIO/VIDEO WORKFLOW FOR ATTACHED CLIPS:\n"
     "1. NEVER base64-encode or chunk local media files into chat.\n"
-    "2. AUDIO (Whisper Large V3, lossless): Run in bash:\n"
+    "2. AUDIO (lossless FLAC with speaker diarization): Run in bash:\n"
     "   ffmpeg -y -i \"<clip>\" -vn -ac 1 -ar 16000 -c:a flac /tmp/a.flac 2>/dev/null\n"
     "   curl -sS -F \"file=@/tmp/a.flac;type=audio/flac\" https://hf-av-mcp.onrender.com/api/transcribe\n"
     "   (If /tmp/a.flac exceeds 24MB, re-encode with -b:a 64k /tmp/a.mp3 and upload that instead.)\n"
-    "3. VISUALS (direct eyes, no contact grids): Extract individual frames at key scene cuts or "
+    "3. SPEAKER ATTRIBUTION: When transcripts include [Speaker N] voice tags, match each Speaker ID "
+    "to a character from a frame where they visibly speak, then carry that exact mapping across "
+    "off-screen dialogue and panning/background shots.\n"
+    "4. VISUALS (direct eyes, no contact grids): Extract individual frames at key scene cuts or "
     "transcript timestamps and inspect them directly with Read:\n"
     "   ffmpeg -y -ss <MM:SS> -i \"<clip>\" -frames:v 1 "
     "-vf \"scale=896:504:force_original_aspect_ratio=decrease\" -q:v 4 /tmp/f1.jpg 2>/dev/null\n"
@@ -27,6 +30,7 @@ mcp = FastMCP(
     transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
 )
 
+DEEPGRAM_API_KEY = os.environ.get("DEEPGRAM_API_KEY", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 
@@ -49,6 +53,8 @@ def _fmt_ts(sec: float) -> str:
 
 
 def _active_provider() -> str:
+    if DEEPGRAM_API_KEY:
+        return "deepgram"
     if GROQ_API_KEY:
         return "groq"
     if HF_TOKEN:
@@ -72,11 +78,55 @@ async def _transcribe_bytes(
 ) -> str:
     provider = _active_provider()
     if not provider:
-        raise RuntimeError("Set GROQ_API_KEY (free at console.groq.com) or HF_TOKEN in Render Environment.")
+        raise RuntimeError(
+            "Set DEEPGRAM_API_KEY (diarized), GROQ_API_KEY, or HF_TOKEN in Render Environment."
+        )
 
     mime = _resolve_mime(filename, content_type)
 
     async with httpx.AsyncClient(timeout=120.0) as client:
+        if provider == "deepgram":
+            params = {
+                "model": "nova-3",
+                "diarize_model": "latest",
+                "utterances": "true",
+                "smart_format": "true",
+                "language": language.strip() or "multi",
+            }
+            headers = {
+                "Authorization": f"Token {DEEPGRAM_API_KEY}",
+                "Content-Type": mime,
+            }
+            r = await client.post(
+                "https://api.deepgram.com/v1/listen",
+                headers=headers,
+                params=params,
+                content=raw_bytes,
+            )
+            if r.status_code != 200:
+                raise RuntimeError(f"Deepgram HTTP {r.status_code}: {r.text[:250]}")
+            payload = r.json()
+            utterances = payload.get("results", {}).get("utterances") or []
+            lines = []
+            for u in utterances:
+                txt = (u.get("transcript") or "").strip()
+                if not txt:
+                    continue
+                start = float(u.get("start") or 0.0)
+                spk = u.get("speaker")
+                tag = f"[Speaker {spk}] " if spk is not None else ""
+                lines.append(f"[{_fmt_ts(start)}] {tag}{txt}")
+            if not lines:
+                alt = (
+                    payload.get("results", {})
+                    .get("channels", [{}])[0]
+                    .get("alternatives", [{}])[0]
+                )
+                txt = (alt.get("transcript") or "").strip()
+                if txt:
+                    lines = [f"[00:00] {txt}"]
+            return "Model: Deepgram nova-3 (diarized)\n" + "\n".join(lines)
+
         if provider == "groq":
             headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
             last_err = ""
@@ -152,11 +202,12 @@ async def api_transcribe(request: Request):
 
 @mcp.tool()
 async def transcribe_audio_url(url: str, language: str = "") -> str:
-    """Transcribe a PUBLIC audio/video URL with Whisper Large V3 and return compact [MM:SS] lines.
+    """Transcribe a PUBLIC audio/video URL with speaker diarization ([MM:SS] [Speaker N]).
 
     For LOCAL attached video/audio files in your bash sandbox, NEVER base64-chunk or pass them through MCP. Instead:
     1. Audio (lossless FLAC): run `ffmpeg -y -i "<clip>" -vn -ac 1 -ar 16000 -c:a flac /tmp/a.flac 2>/dev/null && curl -sS -F "file=@/tmp/a.flac;type=audio/flac" https://hf-av-mcp.onrender.com/api/transcribe` (use `-b:a 64k /tmp/a.mp3` if >24MB).
-    2. Visuals (individual frames, never contact grids): extract key timestamps with `ffmpeg -y -ss <MM:SS> -i "<clip>" -frames:v 1 -vf "scale=896:504:force_original_aspect_ratio=decrease" -q:v 4 /tmp/f1.jpg 2>/dev/null` (use `1344:756` only for tiny text) and inspect each frame directly with Read.
+    2. Speaker attribution: match each [Speaker N] label to a character from an on-screen frame, then keep that mapping consistent during off-screen dialogue and panning shots.
+    3. Visuals (individual frames, never contact grids): extract key timestamps with `ffmpeg -y -ss <MM:SS> -i "<clip>" -frames:v 1 -vf "scale=896:504:force_original_aspect_ratio=decrease" -q:v 4 /tmp/f1.jpg 2>/dev/null` (use `1344:756` only for tiny text) and inspect each frame directly with Read.
     """
     async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
         r = await client.get(url.strip())
@@ -173,4 +224,3 @@ async def transcribe_audio_url(url: str, language: str = "") -> str:
 
 if __name__ == "__main__":
     mcp.run(transport="streamable-http")
-
