@@ -10,7 +10,7 @@ from starlette.responses import PlainTextResponse, JSONResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-SERVER_VERSION = "v4"
+SERVER_VERSION = "v5"
 GEMINI_HOST = "generativelanguage.googleapis.com"
 
 
@@ -23,19 +23,25 @@ def _https(host: str, path: str = "") -> str:
 
 SERVER_INSTRUCTIONS = (
     "LOW-TOKEN MULTIMODAL AUDIO/VIDEO WORKFLOW FOR ATTACHED CLIPS:\n"
-    "1. NEVER base64-encode or chunk local media files into chat.\n"
-    "2. ACCURATE SPEAKER-ATTRIBUTED ANALYSIS (sends compact 480p video+audio so the server "
-    "sees lip sync, cuts, and voices together): Run in bash:\n"
+    "1. NEVER base64-encode or chunk local media files into chat. Save each transcript locally "
+    "after one call and reuse it—do not re-upload the same clip or run multi-call probe loops.\n"
+    "2. MULTI-SPEAKER VIDEO SCENES (default provider=gemini; send full 2-5 min scenes in ONE call "
+    "instead of 20s slices to conserve daily RPD and keep speaker identity consistent):\n"
     "   ffmpeg -y -i \"<clip>\" -vf \"scale=-2:480\" -c:v libx264 -preset veryfast -crf 28 "
     "-c:a aac -b:a 96k -ac 1 -movflags +faststart /tmp/clip480.mp4 2>/dev/null\n"
-    "   curl -sS -F \"file=@/tmp/clip480.mp4;type=video/mp4\" "
-    "-F \"context=<optional known character names or scene context>\" "
+    "   curl -sS -F \"file=@/tmp/clip480.mp4;type=video/mp4\" -F \"format=json\" "
+    "-F \"context=<known character names or scene context>\" "
     + _https("hf-av-mcp.onrender.com", "api/transcribe")
     + "\n"
-    "   (Add `-F \"format=json\"` for strict JSON output instead of normalized plain text. "
-    "For audio-only files, extract FLAC with `-vn -ac 1 -ar 16000 -c:a flac /tmp/a.flac` and upload that.)\n"
-    "3. VISUALS FOR CLAUDE (direct eyes, no contact grids): Extract individual full-clarity frames "
-    "from the ORIGINAL clip at key timestamps returned in step 2 and inspect them directly with Read:\n"
+    "3. SINGLE-SPEAKER / NARRATION / AUDIO-ONLY / GEMINI 429-503 FALLBACK (provider=groq; "
+    "saves Gemini daily quota using lossless 16 kHz mono FLAC, max 25 MB):\n"
+    "   ffmpeg -y -i \"<clip>\" -vn -ac 1 -ar 16000 -c:a flac /tmp/a.flac 2>/dev/null\n"
+    "   curl -sS -F \"file=@/tmp/a.flac;type=audio/flac\" -F \"provider=groq\" -F \"format=json\" "
+    "-F \"context=<optional character names for spelling>\" "
+    + _https("hf-av-mcp.onrender.com", "api/transcribe")
+    + "\n"
+    "4. VISUALS FOR CLAUDE (direct eyes, no contact grids): Extract individual full-clarity frames "
+    "from the ORIGINAL clip at key timestamps returned above and inspect them directly with Read:\n"
     "   ffmpeg -y -ss <MM:SS.t> -i \"<clip>\" -frames:v 1 "
     "-vf \"scale=896:504:force_original_aspect_ratio=decrease\" -q:v 4 /tmp/f1.jpg 2>/dev/null\n"
     "   (Use scale=1344:756:force_original_aspect_ratio=decrease only when reading tiny on-screen text.)"
@@ -59,6 +65,7 @@ STRONG_GEMINI_MODELS = ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-fla
 LITE_GEMINI_MODELS = ("gemini-3.5-flash-lite",)
 
 INLINE_MAX_BYTES = 12 * 1024 * 1024  # 12 MB raw (~16 MB b64, safely under 20 MB inline limit)
+GROQ_MAX_BYTES = 25 * 1024 * 1024  # 25 MB free-tier direct upload cap
 GEMINI_MIN_GAP_SEC = float(os.environ.get("GEMINI_MIN_GAP_SEC", "2.0"))
 GEMINI_LOCK = asyncio.Lock()
 _LAST_GEMINI_DONE = 0.0
@@ -111,6 +118,19 @@ def _fmt_ts(sec: float) -> str:
     return f"{m:02d}:{secs:02d}.{tenths}"
 
 
+def _available_providers() -> list[str]:
+    avail = []
+    if GEMINI_API_KEY:
+        avail.append("gemini")
+    if GROQ_API_KEY:
+        avail.append("groq")
+    if DEEPGRAM_API_KEY:
+        avail.append("deepgram")
+    if HF_TOKEN:
+        avail.append("hf")
+    return avail
+
+
 def _active_provider() -> str:
     if GEMINI_API_KEY:
         return "gemini"
@@ -121,6 +141,30 @@ def _active_provider() -> str:
     if HF_TOKEN:
         return "hf"
     return ""
+
+
+def _resolve_provider(requested: str = "") -> str:
+    req = (requested or "").strip().lower()
+    if not req or req == "auto":
+        provider = _active_provider()
+        if not provider:
+            raise RuntimeError(
+                "Set GEMINI_API_KEY (recommended, native video+audio), GROQ_API_KEY, "
+                "DEEPGRAM_API_KEY, or HF_TOKEN in Render Environment."
+            )
+        return provider
+
+    valid = {"gemini": GEMINI_API_KEY, "groq": GROQ_API_KEY, "deepgram": DEEPGRAM_API_KEY, "hf": HF_TOKEN}
+    if req not in valid:
+        raise ValueError(
+            f"Unknown provider '{req}'. Valid options: auto, gemini, groq, deepgram, hf."
+        )
+    if not valid[req]:
+        avail = ", ".join(_available_providers()) or "none"
+        raise ValueError(
+            f"Provider '{req}' is not configured in Render Environment. Available: {avail}."
+        )
+    return req
 
 
 def _resolve_mime(filename: str, raw_ctype: str) -> str:
@@ -501,12 +545,12 @@ async def _analyze_with_gemini(
                 joined = " | ".join(errors)
                 if saw_unavailable:
                     raise UpstreamUnavailableError(
-                        f"Gemini upstream busy/unavailable ({joined}). Retry later."
+                        f"Gemini upstream busy/unavailable ({joined}). Retry later or use provider=groq for audio."
                     )
                 if saw_rate_limit:
                     raise RateLimitError(
                         f"All strong Gemini models hit quota/rate limits ({joined}). "
-                        "Wait for reset or pass allow_lite=true."
+                        "Use provider=groq for single-speaker audio, wait for reset, or pass allow_lite=true."
                     )
                 raise RuntimeError(f"Gemini analysis failed ({joined})")
             finally:
@@ -531,14 +575,9 @@ async def _transcribe_bytes(
     output_format: str = "text",
     allow_lite: bool = False,
     model_override: str = "",
+    provider_override: str = "",
 ) -> tuple[str | dict, dict]:
-    provider = _active_provider()
-    if not provider:
-        raise RuntimeError(
-            "Set GEMINI_API_KEY (recommended, native video+audio), DEEPGRAM_API_KEY, "
-            "GROQ_API_KEY, or HF_TOKEN in Render Environment."
-        )
-
+    provider = _resolve_provider(provider_override)
     mime = _resolve_mime(filename, content_type)
     want_json = output_format.strip().lower() == "json"
 
@@ -571,8 +610,109 @@ async def _transcribe_bytes(
             return payload, headers
         return _render_text_output(meta, parsed, raw_text), headers
 
-    # Non-Gemini audio fallbacks (Deepgram / Groq / HF)
+    # Non-Gemini audio providers (Groq / Deepgram / HF)
     async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, trust_env=False) as client:
+        if provider == "groq":
+            if len(raw_bytes) > GROQ_MAX_BYTES:
+                raise ValueError(
+                    "Groq free tier max upload size is 25 MB. Extract 16 kHz mono FLAC "
+                    "(-vn -ac 1 -ar 16000 -c:a flac) or 64k MP3 first."
+                )
+            headers_auth = {"Authorization": f"Bearer {GROQ_API_KEY}"}
+            groq_models = (
+                (model_override.strip(),)
+                if model_override.strip()
+                else ("whisper-large-v3", "whisper-large-v3-turbo")
+            )
+            primary_groq = groq_models[0]
+            errors = []
+            saw_rate_limit = False
+            saw_unavailable = False
+
+            for model_id in groq_models:
+                data = {"model": model_id, "response_format": "verbose_json"}
+                if language.strip():
+                    data["language"] = language.strip()
+                if context.strip():
+                    # Groq Whisper prompt is capped at 224 tokens; keep compact for name spelling
+                    data["prompt"] = context.strip()[:600]
+                try:
+                    r = await client.post(
+                        _https("api.groq.com", "openai/v1/audio/transcriptions"),
+                        headers=headers_auth,
+                        data=data,
+                        files={"file": (filename, raw_bytes, mime)},
+                        timeout=HTTP_TIMEOUT,
+                    )
+                except httpx.TimeoutException as e:
+                    saw_unavailable = True
+                    errors.append(_fmt_exc(f"groq({model_id})", e))
+                    continue
+
+                if r.status_code == 200:
+                    payload = r.json()
+                    segs = [s for s in (payload.get("segments") or []) if (s.get("text") or "").strip()]
+                    lines_obj = [
+                        {
+                            "ts": _fmt_ts(float(s.get("start") or 0.0)),
+                            "speaker": "Speaker",
+                            "presence": "audio-only",
+                            "tone": "",
+                            "text": s["text"].strip(),
+                            "overlapping": False,
+                        }
+                        for s in segs
+                    ]
+                    if not lines_obj and (payload.get("text") or "").strip():
+                        lines_obj = [
+                            {
+                                "ts": "00:00.0",
+                                "speaker": "Speaker",
+                                "presence": "audio-only",
+                                "tone": "",
+                                "text": payload["text"].strip(),
+                                "overlapping": False,
+                            }
+                        ]
+                    degraded = model_id != primary_groq
+                    headers = {
+                        "X-AV-Version": SERVER_VERSION,
+                        "X-AV-Provider": "groq",
+                        "X-AV-Model": model_id,
+                        "X-AV-Degraded": "true" if degraded else "false",
+                        "X-AV-Media-Type": "audio",
+                        "X-AV-Transport": "multipart",
+                    }
+                    if want_json:
+                        return {
+                            "provider": "groq",
+                            "model": model_id,
+                            "primary_model": primary_groq,
+                            "degraded": degraded,
+                            "media_type": "audio",
+                            "transport": "multipart",
+                            "cast": [],
+                            "lines": lines_obj,
+                        }, headers
+                    lines_txt = [f"[{ln['ts']}] {ln['text']}" for ln in lines_obj]
+                    return f"Model: Groq {model_id} (audio)\n\n" + "\n".join(lines_txt), headers
+
+                snippet = r.text[:200].replace("\n", " ")
+                errors.append(f"{model_id} HTTP {r.status_code}: {snippet}")
+                if r.status_code == 429:
+                    saw_rate_limit = True
+                elif r.status_code in (500, 502, 503, 504):
+                    saw_unavailable = True
+                elif r.status_code != 404:
+                    raise RuntimeError(f"groq({model_id}): HTTP {r.status_code}: {snippet}")
+
+            joined = " | ".join(errors)
+            if saw_unavailable:
+                raise UpstreamUnavailableError(f"Groq upstream busy/unavailable ({joined}).")
+            if saw_rate_limit:
+                raise RateLimitError(f"Groq rate limit reached ({joined}).")
+            raise RuntimeError(f"groq: {joined}")
+
         if provider == "deepgram":
             params = {
                 "model": "nova-3",
@@ -605,36 +745,8 @@ async def _transcribe_bytes(
                 lines_txt.append(f"[{ts}] {spk}: \"{txt}\"")
             headers = {"X-AV-Version": SERVER_VERSION, "X-AV-Provider": "deepgram", "X-AV-Model": "nova-3", "X-AV-Degraded": "false", "X-AV-Media-Type": "audio"}
             if want_json:
-                return {"provider": "deepgram", "model": "nova-3", "degraded": False, "media_type": "audio", "cast": [], "lines": lines_obj}, headers
+                return {"provider": "deepgram", "model": "nova-3", "primary_model": "nova-3", "degraded": False, "media_type": "audio", "cast": [], "lines": lines_obj}, headers
             return "Model: Deepgram nova-3 (diarized)\n\n" + "\n".join(lines_txt), headers
-
-        if provider == "groq":
-            headers_auth = {"Authorization": f"Bearer {GROQ_API_KEY}"}
-            last_err = ""
-            for model_id in ("whisper-large-v3", "whisper-large-v3-turbo"):
-                data = {"model": model_id, "response_format": "verbose_json"}
-                if language.strip():
-                    data["language"] = language.strip()
-                r = await client.post(
-                    _https("api.groq.com", "openai/v1/audio/transcriptions"),
-                    headers=headers_auth,
-                    data=data,
-                    files={"file": (filename, raw_bytes, mime)},
-                )
-                if r.status_code == 200:
-                    payload = r.json()
-                    segs = [s for s in (payload.get("segments") or []) if (s.get("text") or "").strip()]
-                    headers = {"X-AV-Version": SERVER_VERSION, "X-AV-Provider": "groq", "X-AV-Model": model_id, "X-AV-Degraded": "false", "X-AV-Media-Type": "audio"}
-                    if want_json:
-                        lines_obj = [
-                            {"ts": _fmt_ts(float(s.get("start") or 0.0)), "speaker": "Unknown", "presence": "audio-only", "tone": "", "text": s["text"].strip(), "overlapping": False}
-                            for s in segs
-                        ]
-                        return {"provider": "groq", "model": model_id, "degraded": False, "media_type": "audio", "cast": [], "lines": lines_obj}, headers
-                    lines_txt = [f"[{_fmt_ts(float(s.get('start') or 0.0))}] {s['text'].strip()}" for s in segs]
-                    return f"Model: Groq {model_id}\n\n" + "\n".join(lines_txt), headers
-                last_err = f"{model_id} HTTP {r.status_code}: {r.text[:250]}"
-            raise RuntimeError(f"groq: {last_err}")
 
         r = await client.post(
             _https("router.huggingface.co", "hf-inference/models/openai/whisper-large-v3"),
@@ -649,10 +761,10 @@ async def _transcribe_bytes(
         headers = {"X-AV-Version": SERVER_VERSION, "X-AV-Provider": "hf", "X-AV-Model": "whisper-large-v3", "X-AV-Degraded": "false", "X-AV-Media-Type": "audio"}
         if want_json:
             lines_obj = [
-                {"ts": _fmt_ts(float((c.get("timestamp") or [0.0])[0] or 0.0)), "speaker": "Unknown", "presence": "audio-only", "tone": "", "text": c["text"].strip(), "overlapping": False}
+                {"ts": _fmt_ts(float((c.get("timestamp") or [0.0])[0] or 0.0)), "speaker": "Speaker", "presence": "audio-only", "tone": "", "text": c["text"].strip(), "overlapping": False}
                 for c in chunks
             ]
-            return {"provider": "hf", "model": "whisper-large-v3", "degraded": False, "media_type": "audio", "cast": [], "lines": lines_obj}, headers
+            return {"provider": "hf", "model": "whisper-large-v3", "primary_model": "whisper-large-v3", "degraded": False, "media_type": "audio", "cast": [], "lines": lines_obj}, headers
         lines_txt = [f"[{_fmt_ts(float((c.get('timestamp') or [0.0])[0] or 0.0))}] {c['text'].strip()}" for c in chunks]
         return "Model: HF whisper-large-v3\n\n" + "\n".join(lines_txt), headers
 
@@ -664,6 +776,7 @@ async def health(request: Request):
             "version": SERVER_VERSION,
             "status": "ok",
             "provider": _active_provider() or "none",
+            "available_providers": _available_providers(),
             "gemini_origin": _https(GEMINI_HOST),
             "gemini_models": list(STRONG_GEMINI_MODELS),
             "inline_max_mb": INLINE_MAX_BYTES // (1024 * 1024),
@@ -705,6 +818,9 @@ async def _handle_upload(request: Request):
     model_override = str(
         form.get("model", "") or request.query_params.get("model", "")
     ).strip()
+    provider_override = str(
+        form.get("provider", "") or request.query_params.get("provider", "")
+    ).strip()
 
     try:
         body, resp_headers = await _transcribe_bytes(
@@ -716,10 +832,13 @@ async def _handle_upload(request: Request):
             output_format=output_format,
             allow_lite=allow_lite,
             model_override=model_override,
+            provider_override=provider_override,
         )
         if isinstance(body, dict):
             return JSONResponse(body, headers=resp_headers)
         return PlainTextResponse(body, headers=resp_headers)
+    except ValueError as e:
+        return PlainTextResponse(f"Error: {e}", status_code=400)
     except UpstreamUnavailableError as e:
         return PlainTextResponse(f"Error: {e}", status_code=503)
     except RateLimitError as e:
@@ -740,15 +859,21 @@ async def api_analyze(request: Request):
 
 @mcp.tool()
 async def transcribe_audio_url(
-    url: str, language: str = "", context: str = "", output_format: str = "text"
+    url: str,
+    language: str = "",
+    context: str = "",
+    output_format: str = "text",
+    provider: str = "",
 ) -> str:
     """Analyze a PUBLIC audio/video URL with multimodal speaker-attributed transcription.
 
-    For LOCAL attached video/audio files in your bash sandbox, NEVER base64-chunk or pass them through MCP. Instead:
-    1. Video+Audio analysis (compact 480p mp4 so the server sees lip sync, cuts, and voices together): run
-       `ffmpeg -y -i "<clip>" -vf "scale=-2:480" -c:v libx264 -preset veryfast -crf 28 -c:a aac -b:a 96k -ac 1 -movflags +faststart /tmp/clip480.mp4 2>/dev/null && curl -sS -F "file=@/tmp/clip480.mp4;type=video/mp4" -F "context=<known character names>" [https://hf-av-mcp.onrender.com/api/transcribe](https://hf-av-mcp.onrender.com/api/transcribe)`
-       (Add `-F "format=json"` for strict JSON output. For audio-only files, extract FLAC with `-vn -ac 1 -ar 16000 -c:a flac /tmp/a.flac` instead.)
-    2. Visuals for Claude (individual frames, never contact grids): extract key timestamps from the ORIGINAL clip with
+    For LOCAL attached video/audio files in your bash sandbox, NEVER base64-chunk or pass them through MCP.
+    Save transcripts once per scene and never run multi-call stress tests.
+    1. Multi-speaker video scenes (default provider=gemini; send full 2-5 min scenes in ONE call): run
+       `ffmpeg -y -i "<clip>" -vf "scale=-2:480" -c:v libx264 -preset veryfast -crf 28 -c:a aac -b:a 96k -ac 1 -movflags +faststart /tmp/clip480.mp4 2>/dev/null && curl -sS -F "file=@/tmp/clip480.mp4;type=video/mp4" -F "format=json" -F "context=<known character names>" [https://hf-av-mcp.onrender.com/api/transcribe](https://hf-av-mcp.onrender.com/api/transcribe)`
+    2. Single-speaker / narration / audio-only / Gemini 429-503 fallback (provider=groq, lossless FLAC, max 25 MB): run
+       `ffmpeg -y -i "<clip>" -vn -ac 1 -ar 16000 -c:a flac /tmp/a.flac 2>/dev/null && curl -sS -F "file=@/tmp/a.flac;type=audio/flac" -F "provider=groq" -F "format=json" -F "context=<character names>" [https://hf-av-mcp.onrender.com/api/transcribe](https://hf-av-mcp.onrender.com/api/transcribe)`
+    3. Visuals for Claude (individual frames, never contact grids): extract key timestamps from the ORIGINAL clip with
        `ffmpeg -y -ss <MM:SS.t> -i "<clip>" -frames:v 1 -vf "scale=896:504:force_original_aspect_ratio=decrease" -q:v 4 /tmp/f1.jpg 2>/dev/null`
        (use `1344:756` only for tiny text) and inspect each frame directly with Read.
     """
@@ -770,6 +895,7 @@ async def transcribe_audio_url(
             language=language,
             context=context,
             output_format=output_format,
+            provider_override=provider,
         )
         return json.dumps(body, indent=2) if isinstance(body, dict) else body
     except Exception as e:
