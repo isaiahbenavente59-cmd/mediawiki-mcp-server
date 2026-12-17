@@ -115,6 +115,21 @@ def _resolve_mime(filename: str, raw_ctype: str) -> str:
     return EXT_MIME.get(ext, "video/mp4")
 
 
+def _looks_like_invalid_media(raw_bytes: bytes, mime: str) -> bool:
+    if not (mime.startswith("video/") or mime.startswith("audio/")):
+        return False
+    if len(raw_bytes) < 64:
+        return True
+    sample = raw_bytes[:512]
+    try:
+        decoded = sample.decode("utf-8")
+        if all(ch.isprintable() or ch in "\r\n\t" for ch in decoded):
+            return True
+    except UnicodeDecodeError:
+        return False
+    return False
+
+
 def _extract_json(raw_text: str) -> dict | None:
     text = (raw_text or "").strip()
     if not text:
@@ -251,14 +266,13 @@ def _render_text_output(meta: dict, parsed: dict | None, fallback_raw: str) -> s
 
 async def _upload_via_files_api(
     client: httpx.AsyncClient,
-    base_url: str,
     raw_bytes: bytes,
     filename: str,
     mime: str,
 ) -> tuple[str, str]:
     try:
         start_resp = await client.post(
-            f"{base_url}/upload/v1beta/files",
+            "[https://generativelanguage.googleapis.com/upload/v1beta/files](https://generativelanguage.googleapis.com/upload/v1beta/files)",
             headers={
                 "x-goog-api-key": GEMINI_API_KEY,
                 "X-Goog-Upload-Protocol": "resumable",
@@ -277,7 +291,7 @@ async def _upload_via_files_api(
         raise RuntimeError(
             f"files_upload_init: HTTP {start_resp.status_code}: {start_resp.text[:250]}"
         )
-    upload_url = start_resp.headers.get("x-goog-upload-url")
+    upload_url = (start_resp.headers.get("x-goog-upload-url") or "").strip()
     if not upload_url:
         raise RuntimeError("files_upload_init: missing x-goog-upload-url header")
 
@@ -300,8 +314,8 @@ async def _upload_via_files_api(
         )
     up_json = up_resp.json()
     f_obj = up_json.get("file") or up_json
-    file_name = f_obj.get("name", "")
-    file_uri = f_obj.get("uri", "")
+    file_name = (f_obj.get("name") or "").strip().lstrip("/")
+    file_uri = (f_obj.get("uri") or "").strip()
     state = f_obj.get("state", "ACTIVE")
     if not file_uri:
         raise RuntimeError(f"files_upload_bytes: no file URI returned ({up_resp.text[:200]})")
@@ -314,7 +328,7 @@ async def _upload_via_files_api(
         await asyncio.sleep(2.0)
         try:
             poll = await client.get(
-                f"{base_url}/v1beta/{file_name}",
+                f"[https://generativelanguage.googleapis.com/v1beta/](https://generativelanguage.googleapis.com/v1beta/){file_name}",
                 headers={"x-goog-api-key": GEMINI_API_KEY},
                 timeout=HTTP_TIMEOUT,
             )
@@ -339,7 +353,6 @@ async def _analyze_with_gemini(
     model_override: str = "",
 ) -> tuple[dict, dict | None, str]:
     global _LAST_GEMINI_DONE
-    base_url = "[https://generativelanguage.googleapis.com](https://generativelanguage.googleapis.com)"
     is_video = mime.startswith("video/")
     media_type = "video" if is_video else "audio"
 
@@ -354,7 +367,6 @@ async def _analyze_with_gemini(
     prompt = _build_gemini_prompt(is_video=is_video, language=language, context=context)
 
     async with GEMINI_LOCK:
-        # Pace back-to-back calls slightly to stay clear of burst RPM throttling
         elapsed = time.monotonic() - _LAST_GEMINI_DONE
         if _LAST_GEMINI_DONE > 0 and elapsed < GEMINI_MIN_GAP_SEC:
             await asyncio.sleep(GEMINI_MIN_GAP_SEC - elapsed)
@@ -369,7 +381,7 @@ async def _analyze_with_gemini(
                 else:
                     transport = "files_api"
                     file_name, file_uri = await _upload_via_files_api(
-                        client, base_url, raw_bytes, filename, mime
+                        client, raw_bytes, filename, mime
                     )
                     media_part = {"file_data": {"file_uri": file_uri, "mime_type": mime}}
 
@@ -378,7 +390,9 @@ async def _analyze_with_gemini(
 
                 for model_id in models_to_try:
                     use_thinking_low = True
-                    # Up to 2 attempts per model (handles transient timeout/5xx or 400 on thinkingConfig)
+                    generate_url = (
+                        f"[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/){model_id}:generateContent"
+                    )
                     for attempt in range(2):
                         gen_cfg: dict = {
                             "temperature": 0.1,
@@ -396,7 +410,7 @@ async def _analyze_with_gemini(
 
                         try:
                             gen = await client.post(
-                                f"{base_url}/v1beta/models/{model_id}:generateContent",
+                                generate_url,
                                 headers={
                                     "x-goog-api-key": GEMINI_API_KEY,
                                     "Content-Type": "application/json",
@@ -405,8 +419,7 @@ async def _analyze_with_gemini(
                                 timeout=HTTP_TIMEOUT,
                             )
                         except httpx.TimeoutException as e:
-                            err_msg = _fmt_exc(f"generate({model_id}, try {attempt + 1})", e)
-                            errors.append(err_msg)
+                            errors.append(_fmt_exc(f"generate({model_id}, try {attempt + 1})", e))
                             if attempt == 0:
                                 await asyncio.sleep(2.0)
                                 continue
@@ -426,7 +439,6 @@ async def _analyze_with_gemini(
                                     f"generate({model_id}): blocked or no candidates ({block})"
                                 )
                             parts_out = (cands[0].get("content") or {}).get("parts") or []
-                            # Exclude hidden thinking parts from Gemini 3/4 thinking models
                             raw_text = "".join(
                                 p.get("text", "")
                                 for p in parts_out
@@ -467,7 +479,6 @@ async def _analyze_with_gemini(
                             break
                         if gen.status_code == 404:
                             break
-                        # Hard client error (401/403/400 bad media) -> fail immediately
                         raise RuntimeError(f"generate({model_id}): HTTP {gen.status_code}: {snippet}")
 
                 joined = " | ".join(errors[-4:])
@@ -482,7 +493,7 @@ async def _analyze_with_gemini(
                 if file_name:
                     try:
                         await client.delete(
-                            f"{base_url}/v1beta/{file_name}",
+                            f"[https://generativelanguage.googleapis.com/v1beta/](https://generativelanguage.googleapis.com/v1beta/){file_name}",
                             headers={"x-goog-api-key": GEMINI_API_KEY},
                             timeout=15.0,
                         )
@@ -650,6 +661,15 @@ async def _handle_upload(request: Request):
     if not raw:
         return PlainTextResponse("Error: uploaded media file is empty.", status_code=400)
 
+    filename = getattr(upload, "filename", "clip.mp4") or "clip.mp4"
+    ctype = getattr(upload, "content_type", "") or ""
+    mime = _resolve_mime(filename, ctype)
+    if _looks_like_invalid_media(raw, mime):
+        return PlainTextResponse(
+            f"Error: uploaded file '{filename}' does not look like valid {mime} media.",
+            status_code=400,
+        )
+
     language = str(form.get("language", "") or "").strip()
     context = str(form.get("context", "") or "").strip()
     output_format = str(
@@ -661,9 +681,6 @@ async def _handle_upload(request: Request):
     model_override = str(
         form.get("model", "") or request.query_params.get("model", "")
     ).strip()
-
-    filename = getattr(upload, "filename", "clip.mp4") or "clip.mp4"
-    ctype = getattr(upload, "content_type", "") or ""
 
     try:
         body, resp_headers = await _transcribe_bytes(
