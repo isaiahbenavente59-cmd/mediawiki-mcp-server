@@ -10,7 +10,7 @@ from starlette.responses import PlainTextResponse, JSONResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-SERVER_VERSION = "v7"
+SERVER_VERSION = "v8"
 GEMINI_HOST = "generativelanguage.googleapis.com"
 
 
@@ -290,14 +290,18 @@ def _build_gemini_prompt(is_video: bool, language: str = "", context: str = "") 
         line_rule,
         presence_rule,
         f"- {cue_rule}",
+        "- WRITE WORDS STRICTLY AS SPOKEN: Use Context / Known Characters ONLY for labelling speakers "
+        "(cast[].name and lines[].speaker). NEVER alter, normalize, or substitute any spoken word or "
+        "name inside lines[].text to match the cast list—if a character says an alias, nickname, or "
+        "different name aloud, transcribe the exact word heard in the audio verbatim.",
         "- Use tenths-of-a-second timestamps in MM:SS.t format (e.g., \"00:04.2\").",
         "- Never merge two different speakers into one entry. If characters overlap, split onto consecutive entries with \"overlapping\": true.",
-        "- Transcribe dialogue verbatim. Include brief non-verbal beats (sighs, laughs, impacts, music cuts) only when story-relevant.",
+        "- Include brief non-verbal beats (sighs, laughs, impacts, music cuts) only when story-relevant.",
     ]
     if language.strip():
         parts.append(f"- Primary spoken language hint: {language.strip()} (transcribe verbatim).")
     if context.strip():
-        parts.append(f"Context / Known Characters:\n{context.strip()}")
+        parts.append(f"Context / Known Characters (for speaker labels ONLY, never alter spoken words):\n{context.strip()}")
     return "\n".join(parts)
 
 
@@ -551,6 +555,7 @@ async def _analyze_with_gemini(
                                 "model": model_id,
                                 "primary_model": primary_model,
                                 "degraded": model_id != primary_model,
+                                "failed_models": errors,
                                 "media_type": media_type,
                                 "transport": transport,
                             }
@@ -687,7 +692,18 @@ async def _transcribe_bytes(
 
                 if r.status_code == 200:
                     payload = r.json()
-                    segs = [s for s in (payload.get("segments") or []) if (s.get("text") or "").strip()]
+                    segs = []
+                    for s in payload.get("segments") or []:
+                        txt = (s.get("text") or "").strip()
+                        if not txt:
+                            continue
+                        # Conservative Whisper silence-hallucination guard (e.g., "The End" over closing music)
+                        no_speech = float(s.get("no_speech_prob") or 0.0)
+                        avg_lp = float(s.get("avg_logprob") or 0.0)
+                        if no_speech >= 0.7 and avg_lp < -1.0:
+                            continue
+                        segs.append(s)
+
                     lines_obj = [
                         {
                             "ts": _fmt_ts(float(s.get("start") or 0.0)),
@@ -725,6 +741,7 @@ async def _transcribe_bytes(
                             "model": model_id,
                             "primary_model": primary_groq,
                             "degraded": degraded,
+                            "failed_models": errors,
                             "media_type": "audio",
                             "transport": "multipart",
                             "cast": [],
@@ -781,7 +798,7 @@ async def _transcribe_bytes(
                 lines_txt.append(f"[{ts}] {spk}: \"{txt}\"")
             headers = {"X-AV-Version": SERVER_VERSION, "X-AV-Provider": "deepgram", "X-AV-Model": "nova-3", "X-AV-Degraded": "false", "X-AV-Media-Type": "audio"}
             if want_json:
-                return {"provider": "deepgram", "model": "nova-3", "primary_model": "nova-3", "degraded": False, "media_type": "audio", "cast": [], "lines": lines_obj}, headers
+                return {"provider": "deepgram", "model": "nova-3", "primary_model": "nova-3", "degraded": False, "failed_models": [], "media_type": "audio", "cast": [], "lines": lines_obj}, headers
             return "Model: Deepgram nova-3 (diarized)\n\n" + "\n".join(lines_txt), headers
 
         r = await client.post(
@@ -800,7 +817,7 @@ async def _transcribe_bytes(
                 {"ts": _fmt_ts(float((c.get("timestamp") or [0.0])[0] or 0.0)), "speaker": "Speaker", "presence": "audio-only", "tone": "", "text": c["text"].strip(), "overlapping": False}
                 for c in chunks
             ]
-            return {"provider": "hf", "model": "whisper-large-v3", "primary_model": "whisper-large-v3", "degraded": False, "media_type": "audio", "cast": [], "lines": lines_obj}, headers
+            return {"provider": "hf", "model": "whisper-large-v3", "primary_model": "whisper-large-v3", "degraded": False, "failed_models": [], "media_type": "audio", "cast": [], "lines": lines_obj}, headers
         lines_txt = [f"[{_fmt_ts(float((c.get('timestamp') or [0.0])[0] or 0.0))}] {c['text'].strip()}" for c in chunks]
         return "Model: HF whisper-large-v3\n\n" + "\n".join(lines_txt), headers
 
