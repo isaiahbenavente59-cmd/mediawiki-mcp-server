@@ -10,6 +10,17 @@ from starlette.responses import PlainTextResponse, JSONResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
+SERVER_VERSION = "v3"
+GEMINI_HOST = "generativelanguage.googleapis.com"
+
+
+def _https(host: str, path: str = "") -> str:
+    clean_host = host.strip().strip("/")
+    clean_path = path.strip().lstrip("/")
+    base = "https" + "://" + clean_host
+    return f"{base}/{clean_path}" if clean_path else base
+
+
 SERVER_INSTRUCTIONS = (
     "LOW-TOKEN MULTIMODAL AUDIO/VIDEO WORKFLOW FOR ATTACHED CLIPS:\n"
     "1. NEVER base64-encode or chunk local media files into chat.\n"
@@ -19,7 +30,8 @@ SERVER_INSTRUCTIONS = (
     "-c:a aac -b:a 96k -ac 1 -movflags +faststart /tmp/clip480.mp4 2>/dev/null\n"
     "   curl -sS -F \"file=@/tmp/clip480.mp4;type=video/mp4\" "
     "-F \"context=<optional known character names or scene context>\" "
-    "https://hf-av-mcp.onrender.com/api/transcribe\n"
+    + _https("hf-av-mcp.onrender.com", "api/transcribe")
+    + "\n"
     "   (Add `-F \"format=json\"` for strict JSON output instead of normalized plain text. "
     "For audio-only files, extract FLAC with `-vn -ac 1 -ar 16000 -c:a flac /tmp/a.flac` and upload that.)\n"
     "3. VISUALS FOR CLAUDE (direct eyes, no contact grids): Extract individual full-clarity frames "
@@ -270,9 +282,10 @@ async def _upload_via_files_api(
     filename: str,
     mime: str,
 ) -> tuple[str, str]:
+    init_url = _https(GEMINI_HOST, "upload/v1beta/files")
     try:
         start_resp = await client.post(
-            "[https://generativelanguage.googleapis.com/upload/v1beta/files](https://generativelanguage.googleapis.com/upload/v1beta/files)",
+            init_url,
             headers={
                 "x-goog-api-key": GEMINI_API_KEY,
                 "X-Goog-Upload-Protocol": "resumable",
@@ -285,7 +298,7 @@ async def _upload_via_files_api(
             timeout=UPLOAD_TIMEOUT,
         )
     except Exception as e:
-        raise RuntimeError(_fmt_exc("files_upload_init", e)) from e
+        raise RuntimeError(_fmt_exc(f"files_upload_init(url={init_url!r})", e)) from e
 
     if start_resp.status_code != 200:
         raise RuntimeError(
@@ -294,6 +307,8 @@ async def _upload_via_files_api(
     upload_url = (start_resp.headers.get("x-goog-upload-url") or "").strip()
     if not upload_url:
         raise RuntimeError("files_upload_init: missing x-goog-upload-url header")
+    if upload_url.startswith("/"):
+        upload_url = _https(GEMINI_HOST, upload_url)
 
     try:
         up_resp = await client.post(
@@ -306,7 +321,7 @@ async def _upload_via_files_api(
             timeout=UPLOAD_TIMEOUT,
         )
     except Exception as e:
-        raise RuntimeError(_fmt_exc("files_upload_bytes", e)) from e
+        raise RuntimeError(_fmt_exc(f"files_upload_bytes(url={upload_url[:80]!r})", e)) from e
 
     if up_resp.status_code != 200:
         raise RuntimeError(
@@ -320,6 +335,7 @@ async def _upload_via_files_api(
     if not file_uri:
         raise RuntimeError(f"files_upload_bytes: no file URI returned ({up_resp.text[:200]})")
 
+    poll_url = _https(GEMINI_HOST, f"v1beta/{file_name}")
     for _ in range(45):
         if state == "ACTIVE":
             break
@@ -328,12 +344,12 @@ async def _upload_via_files_api(
         await asyncio.sleep(2.0)
         try:
             poll = await client.get(
-                f"[https://generativelanguage.googleapis.com/v1beta/](https://generativelanguage.googleapis.com/v1beta/){file_name}",
+                poll_url,
                 headers={"x-goog-api-key": GEMINI_API_KEY},
                 timeout=HTTP_TIMEOUT,
             )
         except Exception as e:
-            raise RuntimeError(_fmt_exc("files_poll", e)) from e
+            raise RuntimeError(_fmt_exc(f"files_poll(url={poll_url!r})", e)) from e
         if poll.status_code != 200:
             raise RuntimeError(f"files_poll: HTTP {poll.status_code}: {poll.text[:250]}")
         state = poll.json().get("state", "")
@@ -373,7 +389,7 @@ async def _analyze_with_gemini(
 
         file_name = ""
         transport = "inline"
-        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, trust_env=False) as client:
             try:
                 if len(raw_bytes) <= INLINE_MAX_BYTES:
                     b64_data = base64.b64encode(raw_bytes).decode("ascii")
@@ -390,9 +406,7 @@ async def _analyze_with_gemini(
 
                 for model_id in models_to_try:
                     use_thinking_low = True
-                    generate_url = (
-                        f"[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/){model_id}:generateContent"
-                    )
+                    generate_url = _https(GEMINI_HOST, f"v1beta/models/{model_id}:generateContent")
                     for attempt in range(2):
                         gen_cfg: dict = {
                             "temperature": 0.1,
@@ -419,13 +433,17 @@ async def _analyze_with_gemini(
                                 timeout=HTTP_TIMEOUT,
                             )
                         except httpx.TimeoutException as e:
-                            errors.append(_fmt_exc(f"generate({model_id}, try {attempt + 1})", e))
+                            errors.append(
+                                _fmt_exc(f"generate({model_id}, try {attempt + 1})", e)
+                            )
                             if attempt == 0:
                                 await asyncio.sleep(2.0)
                                 continue
                             break
                         except Exception as e:
-                            errors.append(_fmt_exc(f"generate({model_id})", e))
+                            errors.append(
+                                _fmt_exc(f"generate({model_id}, url={generate_url!r})", e)
+                            )
                             break
 
                         if gen.status_code == 200:
@@ -493,7 +511,7 @@ async def _analyze_with_gemini(
                 if file_name:
                     try:
                         await client.delete(
-                            f"[https://generativelanguage.googleapis.com/v1beta/](https://generativelanguage.googleapis.com/v1beta/){file_name}",
+                            _https(GEMINI_HOST, f"v1beta/{file_name}"),
                             headers={"x-goog-api-key": GEMINI_API_KEY},
                             timeout=15.0,
                         )
@@ -532,6 +550,7 @@ async def _transcribe_bytes(
             model_override=model_override,
         )
         headers = {
+            "X-AV-Version": SERVER_VERSION,
             "X-AV-Provider": "gemini",
             "X-AV-Model": meta["model"],
             "X-AV-Degraded": "true" if meta["degraded"] else "false",
@@ -550,7 +569,7 @@ async def _transcribe_bytes(
         return _render_text_output(meta, parsed, raw_text), headers
 
     # Non-Gemini audio fallbacks (Deepgram / Groq / HF)
-    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, trust_env=False) as client:
         if provider == "deepgram":
             params = {
                 "model": "nova-3",
@@ -560,7 +579,7 @@ async def _transcribe_bytes(
                 "language": language.strip() or "multi",
             }
             r = await client.post(
-                "[https://api.deepgram.com/v1/listen](https://api.deepgram.com/v1/listen)",
+                _https("api.deepgram.com", "v1/listen"),
                 headers={"Authorization": f"Token {DEEPGRAM_API_KEY}", "Content-Type": mime},
                 params=params,
                 content=raw_bytes,
@@ -581,7 +600,7 @@ async def _transcribe_bytes(
                     {"ts": ts, "speaker": spk, "presence": "audio-only", "tone": "", "text": txt, "overlapping": False}
                 )
                 lines_txt.append(f"[{ts}] {spk}: \"{txt}\"")
-            headers = {"X-AV-Provider": "deepgram", "X-AV-Model": "nova-3", "X-AV-Degraded": "false", "X-AV-Media-Type": "audio"}
+            headers = {"X-AV-Version": SERVER_VERSION, "X-AV-Provider": "deepgram", "X-AV-Model": "nova-3", "X-AV-Degraded": "false", "X-AV-Media-Type": "audio"}
             if want_json:
                 return {"provider": "deepgram", "model": "nova-3", "degraded": False, "media_type": "audio", "cast": [], "lines": lines_obj}, headers
             return "Model: Deepgram nova-3 (diarized)\n\n" + "\n".join(lines_txt), headers
@@ -594,7 +613,7 @@ async def _transcribe_bytes(
                 if language.strip():
                     data["language"] = language.strip()
                 r = await client.post(
-                    "[https://api.groq.com/openai/v1/audio/transcriptions](https://api.groq.com/openai/v1/audio/transcriptions)",
+                    _https("api.groq.com", "openai/v1/audio/transcriptions"),
                     headers=headers_auth,
                     data=data,
                     files={"file": (filename, raw_bytes, mime)},
@@ -602,7 +621,7 @@ async def _transcribe_bytes(
                 if r.status_code == 200:
                     payload = r.json()
                     segs = [s for s in (payload.get("segments") or []) if (s.get("text") or "").strip()]
-                    headers = {"X-AV-Provider": "groq", "X-AV-Model": model_id, "X-AV-Degraded": "false", "X-AV-Media-Type": "audio"}
+                    headers = {"X-AV-Version": SERVER_VERSION, "X-AV-Provider": "groq", "X-AV-Model": model_id, "X-AV-Degraded": "false", "X-AV-Media-Type": "audio"}
                     if want_json:
                         lines_obj = [
                             {"ts": _fmt_ts(float(s.get("start") or 0.0)), "speaker": "Unknown", "presence": "audio-only", "tone": "", "text": s["text"].strip(), "overlapping": False}
@@ -615,7 +634,7 @@ async def _transcribe_bytes(
             raise RuntimeError(f"groq: {last_err}")
 
         r = await client.post(
-            "[https://router.huggingface.co/hf-inference/models/openai/whisper-large-v3](https://router.huggingface.co/hf-inference/models/openai/whisper-large-v3)",
+            _https("router.huggingface.co", "hf-inference/models/openai/whisper-large-v3"),
             headers={"Authorization": f"Bearer {HF_TOKEN}", "Content-Type": mime},
             params={"return_timestamps": "true"},
             content=raw_bytes,
@@ -624,7 +643,7 @@ async def _transcribe_bytes(
             raise RuntimeError(f"hf: HTTP {r.status_code}: {r.text[:250]}")
         payload = r.json()
         chunks = [c for c in (payload.get("chunks") or []) if (c.get("text") or "").strip()]
-        headers = {"X-AV-Provider": "hf", "X-AV-Model": "whisper-large-v3", "X-AV-Degraded": "false", "X-AV-Media-Type": "audio"}
+        headers = {"X-AV-Version": SERVER_VERSION, "X-AV-Provider": "hf", "X-AV-Model": "whisper-large-v3", "X-AV-Degraded": "false", "X-AV-Media-Type": "audio"}
         if want_json:
             lines_obj = [
                 {"ts": _fmt_ts(float((c.get("timestamp") or [0.0])[0] or 0.0)), "speaker": "Unknown", "presence": "audio-only", "tone": "", "text": c["text"].strip(), "overlapping": False}
@@ -639,8 +658,10 @@ async def _transcribe_bytes(
 async def health(request: Request):
     return JSONResponse(
         {
+            "version": SERVER_VERSION,
             "status": "ok",
             "provider": _active_provider() or "none",
+            "gemini_origin": _https(GEMINI_HOST),
             "gemini_models": list(STRONG_GEMINI_MODELS),
             "inline_max_mb": INLINE_MAX_BYTES // (1024 * 1024),
         }
@@ -726,7 +747,7 @@ async def transcribe_audio_url(
        `ffmpeg -y -ss <MM:SS.t> -i "<clip>" -frames:v 1 -vf "scale=896:504:force_original_aspect_ratio=decrease" -q:v 4 /tmp/f1.jpg 2>/dev/null`
        (use `1344:756` only for tiny text) and inspect each frame directly with Read.
     """
-    async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
+    async with httpx.AsyncClient(follow_redirects=True, timeout=60.0, trust_env=False) as client:
         try:
             r = await client.get(url.strip())
         except Exception as e:
