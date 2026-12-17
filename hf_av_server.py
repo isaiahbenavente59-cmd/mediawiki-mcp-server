@@ -1,5 +1,9 @@
 import asyncio
+import base64
+import json
 import os
+import re
+import time
 import httpx
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse, JSONResponse
@@ -16,10 +20,11 @@ SERVER_INSTRUCTIONS = (
     "   curl -sS -F \"file=@/tmp/clip480.mp4;type=video/mp4\" "
     "-F \"context=<optional known character names or scene context>\" "
     "https://hf-av-mcp.onrender.com/api/transcribe\n"
-    "   (For audio-only files, extract FLAC with `-vn -ac 1 -ar 16000 -c:a flac /tmp/a.flac` and upload that.)\n"
+    "   (Add `-F \"format=json\"` for strict JSON output instead of normalized plain text. "
+    "For audio-only files, extract FLAC with `-vn -ac 1 -ar 16000 -c:a flac /tmp/a.flac` and upload that.)\n"
     "3. VISUALS FOR CLAUDE (direct eyes, no contact grids): Extract individual full-clarity frames "
     "from the ORIGINAL clip at key timestamps returned in step 2 and inspect them directly with Read:\n"
-    "   ffmpeg -y -ss <MM:SS> -i \"<clip>\" -frames:v 1 "
+    "   ffmpeg -y -ss <MM:SS.t> -i \"<clip>\" -frames:v 1 "
     "-vf \"scale=896:504:force_original_aspect_ratio=decrease\" -q:v 4 /tmp/f1.jpg 2>/dev/null\n"
     "   (Use scale=1344:756:force_original_aspect_ratio=decrease only when reading tiny on-screen text.)"
 )
@@ -37,7 +42,17 @@ DEEPGRAM_API_KEY = os.environ.get("DEEPGRAM_API_KEY", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 
-GEMINI_MODELS = ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite")
+# Strong free-tier multimodal models only; flash-lite is opt-in via allow_lite=true
+STRONG_GEMINI_MODELS = ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash")
+LITE_GEMINI_MODELS = ("gemini-3.5-flash-lite",)
+
+INLINE_MAX_BYTES = 12 * 1024 * 1024  # 12 MB raw (~16 MB b64, safely under 20 MB inline limit)
+GEMINI_MIN_GAP_SEC = float(os.environ.get("GEMINI_MIN_GAP_SEC", "2.0"))
+GEMINI_LOCK = asyncio.Lock()
+_LAST_GEMINI_DONE = 0.0
+
+HTTP_TIMEOUT = httpx.Timeout(connect=15.0, read=75.0, write=45.0, pool=15.0)
+UPLOAD_TIMEOUT = httpx.Timeout(connect=15.0, read=60.0, write=90.0, pool=15.0)
 
 EXT_MIME = {
     ".mp4": "video/mp4",
@@ -55,11 +70,29 @@ EXT_MIME = {
 }
 
 
+class RateLimitError(RuntimeError):
+    """Raised when all allowed upstream models are rate-limited (HTTP 429)."""
+
+
+def _fmt_exc(step: str, exc: Exception) -> str:
+    msg = str(exc).strip()
+    if msg:
+        return f"{step}: {type(exc).__name__}: {msg}"
+    if isinstance(exc, httpx.TimeoutException):
+        return f"{step}: {type(exc).__name__} (upstream timed out)"
+    return f"{step}: {type(exc).__name__} ({exc!r})"
+
+
 def _fmt_ts(sec: float) -> str:
-    s = max(0, int(round(sec)))
-    h, rem = divmod(s, 3600)
-    m, s = divmod(rem, 60)
-    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+    s = max(0.0, float(sec))
+    total_tenths = int(round(s * 10))
+    tenths = total_tenths % 10
+    whole = total_tenths // 10
+    h, rem = divmod(whole, 3600)
+    m, secs = divmod(rem, 60)
+    if h:
+        return f"{h}:{m:02d}:{secs:02d}.{tenths}"
+    return f"{m:02d}:{secs:02d}.{tenths}"
 
 
 def _active_provider() -> str:
@@ -82,28 +115,218 @@ def _resolve_mime(filename: str, raw_ctype: str) -> str:
     return EXT_MIME.get(ext, "video/mp4")
 
 
-def _build_gemini_prompt(language: str = "", context: str = "") -> str:
+def _extract_json(raw_text: str) -> dict | None:
+    text = (raw_text or "").strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text)
+    try:
+        obj = json.loads(text)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        pass
+    start, end = text.find("{"), text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            obj = json.loads(text[start : end + 1])
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            return None
+    return None
+
+
+def _build_gemini_prompt(is_video: bool, language: str = "", context: str = "") -> str:
+    if is_video:
+        mode_header = (
+            "Watch the video and listen to the audio carefully to produce an accurate, verbatim, "
+            "speaker-attributed transcript for fiction/script analysis."
+        )
+        cast_rule = (
+            "- cast: array of objects {\"name\": string, \"traits\": string} listing each speaking "
+            "character with a concise visual + vocal identifier (use known names if recognizable "
+            "or provided in Context; never use lazy one-word labels like 'MAN' when distinctive "
+            "visual traits exist)."
+        )
+        line_rule = (
+            "- lines: chronological array of spoken lines and story-relevant non-verbal audio beats, "
+            "each as {\"ts\": \"MM:SS.t\", \"speaker\": string, \"presence\": \"on-screen\"|\"off-screen\"|\"voiceover\"|\"sfx\", "
+            "\"tone\": string, \"text\": string, \"overlapping\": boolean}."
+        )
+        cue_rule = (
+            "Use BOTH visual cues (lip movement, framing, gestures) AND consistent voice timbre to "
+            "keep speaker attribution accurate during off-screen lines, panning shots, and fast exchanges."
+        )
+    else:
+        mode_header = (
+            "Listen carefully to this AUDIO-ONLY recording (there is NO video track) to produce an "
+            "accurate, verbatim, speaker-attributed transcript."
+        )
+        cast_rule = (
+            "- cast: array of objects {\"name\": string, \"traits\": string} listing each speaker "
+            "using ONLY audible vocal traits (pitch, register, cadence, accent, tone) or names "
+            "provided in Context. NEVER invent or guess physical appearance, hair color, clothing, "
+            "glasses, weapons, or visual scenes."
+        )
+        line_rule = (
+            "- lines: chronological array of spoken lines and story-relevant audio beats, each as "
+            "{\"ts\": \"MM:SS.t\", \"speaker\": string, \"presence\": \"audio-only\", "
+            "\"tone\": string, \"text\": string, \"overlapping\": boolean}."
+        )
+        cue_rule = (
+            "Separate speakers strictly by voice timbre and delivery. Do NOT describe visuals or "
+            "label lines on-screen/off-screen since no video exists."
+        )
+
     parts = [
-        "Watch the video and listen to the audio carefully to produce an accurate, verbatim, "
-        "speaker-attributed transcript for fiction/script analysis.",
+        mode_header,
+        "Return ONLY valid JSON matching this exact top-level structure (no Markdown, no preamble):",
+        "{",
+        "  \"cast\": [{\"name\": \"...\", \"traits\": \"...\"}],",
+        "  \"lines\": [{\"ts\": \"00:00.0\", \"speaker\": \"...\", \"presence\": \"...\", \"tone\": \"...\", \"text\": \"...\", \"overlapping\": false}]",
+        "}",
         "Rules:",
-        "1. First output a brief 'CAST / VOICE KEY' listing each speaking character with a short "
-        "visual + vocal identifier (use known names if recognizable or provided in Context).",
-        "2. Then output every spoken line chronologically in this exact format:\n"
-        "   [MM:SS] Speaker Name (on-screen/off-screen, vocal tone/delivery): \"Exact verbatim dialogue\"",
-        "3. Use BOTH visual cues (lip movement, framing, character gestures) AND consistent voice "
-        "timbre to keep speaker attribution accurate during off-screen lines, voiceovers, "
-        "panning/background shots, and rapid back-and-forth exchanges.",
-        "4. Never merge two different speakers into one line. If two characters overlap, split "
-        "them onto consecutive timestamped lines and note '(overlapping)'.",
-        "5. Note brief non-verbal audio beats inline only when story-relevant (e.g., sighs, laughs, "
-        "gunshots, impacts, sudden music cuts).",
+        cast_rule,
+        line_rule,
+        f"- {cue_rule}",
+        "- Use tenths-of-a-second timestamps in MM:SS.t format (e.g., \"00:04.2\").",
+        "- Never merge two different speakers into one entry. If characters overlap, split onto consecutive entries with \"overlapping\": true.",
+        "- Transcribe dialogue verbatim. Include brief non-verbal beats (sighs, laughs, impacts, music cuts) only when story-relevant.",
     ]
     if language.strip():
-        parts.append(f"6. Primary spoken language hint: {language.strip()} (transcribe verbatim).")
+        parts.append(f"- Primary spoken language hint: {language.strip()} (transcribe verbatim).")
     if context.strip():
         parts.append(f"Context / Known Characters:\n{context.strip()}")
     return "\n".join(parts)
+
+
+def _render_text_output(meta: dict, parsed: dict | None, fallback_raw: str) -> str:
+    degraded_note = " [FALLBACK]" if meta.get("degraded") else ""
+    header = (
+        f"Model: Gemini {meta['model']} ({meta['media_type']}, {meta['transport']}){degraded_note}"
+    )
+    if not parsed:
+        return f"{header}\n\n{fallback_raw.strip()}"
+
+    out = [header, "", "CAST / VOICE KEY"]
+    cast = parsed.get("cast") or []
+    if cast:
+        for c in cast:
+            if not isinstance(c, dict):
+                continue
+            name = str(c.get("name") or "Unknown").strip()
+            traits = str(c.get("traits") or "").strip()
+            out.append(f"- {name}: {traits}" if traits else f"- {name}")
+    else:
+        out.append("- (none listed)")
+
+    out.extend(["", "TRANSCRIPT"])
+    for item in parsed.get("lines") or []:
+        if not isinstance(item, dict):
+            continue
+        ts = str(item.get("ts") or "00:00.0").strip()
+        speaker = str(item.get("speaker") or "Unknown").strip()
+        presence = str(item.get("presence") or "").strip()
+        tone = str(item.get("tone") or "").strip()
+        text = str(item.get("text") or "").strip()
+        overlapping = bool(item.get("overlapping"))
+
+        tags = []
+        if meta["media_type"] == "video" and presence and presence.lower() != "audio-only":
+            tags.append(presence)
+        if tone:
+            tags.append(tone)
+        if overlapping:
+            tags.append("overlapping")
+        tag_str = f" ({', '.join(tags)})" if tags else ""
+
+        if presence.lower() == "sfx" or speaker.lower() in ("sfx", "audio", "sound"):
+            out.append(f"[{ts}] [{speaker}{tag_str}] {text}")
+        else:
+            out.append(f"[{ts}] {speaker}{tag_str}: \"{text}\"")
+
+    return "\n".join(out)
+
+
+async def _upload_via_files_api(
+    client: httpx.AsyncClient,
+    base_url: str,
+    raw_bytes: bytes,
+    filename: str,
+    mime: str,
+) -> tuple[str, str]:
+    try:
+        start_resp = await client.post(
+            f"{base_url}/upload/v1beta/files",
+            headers={
+                "x-goog-api-key": GEMINI_API_KEY,
+                "X-Goog-Upload-Protocol": "resumable",
+                "X-Goog-Upload-Command": "start",
+                "X-Goog-Upload-Header-Content-Length": str(len(raw_bytes)),
+                "X-Goog-Upload-Header-Content-Type": mime,
+                "Content-Type": "application/json",
+            },
+            json={"file": {"display_name": filename}},
+            timeout=UPLOAD_TIMEOUT,
+        )
+    except Exception as e:
+        raise RuntimeError(_fmt_exc("files_upload_init", e)) from e
+
+    if start_resp.status_code != 200:
+        raise RuntimeError(
+            f"files_upload_init: HTTP {start_resp.status_code}: {start_resp.text[:250]}"
+        )
+    upload_url = start_resp.headers.get("x-goog-upload-url")
+    if not upload_url:
+        raise RuntimeError("files_upload_init: missing x-goog-upload-url header")
+
+    try:
+        up_resp = await client.post(
+            upload_url,
+            headers={
+                "X-Goog-Upload-Offset": "0",
+                "X-Goog-Upload-Command": "upload, finalize",
+            },
+            content=raw_bytes,
+            timeout=UPLOAD_TIMEOUT,
+        )
+    except Exception as e:
+        raise RuntimeError(_fmt_exc("files_upload_bytes", e)) from e
+
+    if up_resp.status_code != 200:
+        raise RuntimeError(
+            f"files_upload_bytes: HTTP {up_resp.status_code}: {up_resp.text[:250]}"
+        )
+    up_json = up_resp.json()
+    f_obj = up_json.get("file") or up_json
+    file_name = f_obj.get("name", "")
+    file_uri = f_obj.get("uri", "")
+    state = f_obj.get("state", "ACTIVE")
+    if not file_uri:
+        raise RuntimeError(f"files_upload_bytes: no file URI returned ({up_resp.text[:200]})")
+
+    for _ in range(45):
+        if state == "ACTIVE":
+            break
+        if state == "FAILED":
+            raise RuntimeError("files_poll: Gemini Files API failed to process media")
+        await asyncio.sleep(2.0)
+        try:
+            poll = await client.get(
+                f"{base_url}/v1beta/{file_name}",
+                headers={"x-goog-api-key": GEMINI_API_KEY},
+                timeout=HTTP_TIMEOUT,
+            )
+        except Exception as e:
+            raise RuntimeError(_fmt_exc("files_poll", e)) from e
+        if poll.status_code != 200:
+            raise RuntimeError(f"files_poll: HTTP {poll.status_code}: {poll.text[:250]}")
+        state = poll.json().get("state", "")
+
+    if state != "ACTIVE":
+        raise RuntimeError(f"files_poll: timed out waiting for ACTIVE (last state: {state})")
+    return file_name, file_uri
 
 
 async def _analyze_with_gemini(
@@ -112,124 +335,159 @@ async def _analyze_with_gemini(
     mime: str,
     language: str = "",
     context: str = "",
-) -> str:
-    base_url = "https://generativelanguage.googleapis.com"
-    file_name = ""
+    allow_lite: bool = False,
+    model_override: str = "",
+) -> tuple[dict, dict | None, str]:
+    global _LAST_GEMINI_DONE
+    base_url = "[https://generativelanguage.googleapis.com](https://generativelanguage.googleapis.com)"
+    is_video = mime.startswith("video/")
+    media_type = "video" if is_video else "audio"
 
-    async with httpx.AsyncClient(timeout=180.0) as client:
-        try:
-            # 1. Start resumable upload to Gemini Files API
-            start_resp = await client.post(
-                f"{base_url}/upload/v1beta/files",
-                headers={
-                    "x-goog-api-key": GEMINI_API_KEY,
-                    "X-Goog-Upload-Protocol": "resumable",
-                    "X-Goog-Upload-Command": "start",
-                    "X-Goog-Upload-Header-Content-Length": str(len(raw_bytes)),
-                    "X-Goog-Upload-Header-Content-Type": mime,
-                    "Content-Type": "application/json",
-                },
-                json={"file": {"display_name": filename}},
-            )
-            if start_resp.status_code != 200:
-                raise RuntimeError(
-                    f"Gemini upload init HTTP {start_resp.status_code}: {start_resp.text[:250]}"
-                )
-            upload_url = start_resp.headers.get("x-goog-upload-url")
-            if not upload_url:
-                raise RuntimeError("Gemini upload init missing x-goog-upload-url header.")
+    if model_override.strip():
+        models_to_try = (model_override.strip(),)
+    elif allow_lite:
+        models_to_try = STRONG_GEMINI_MODELS + LITE_GEMINI_MODELS
+    else:
+        models_to_try = STRONG_GEMINI_MODELS
 
-            # 2. Upload media bytes and finalize
-            up_resp = await client.post(
-                upload_url,
-                headers={
-                    "Content-Length": str(len(raw_bytes)),
-                    "X-Goog-Upload-Offset": "0",
-                    "X-Goog-Upload-Command": "upload, finalize",
-                },
-                content=raw_bytes,
-            )
-            if up_resp.status_code != 200:
-                raise RuntimeError(
-                    f"Gemini upload HTTP {up_resp.status_code}: {up_resp.text[:250]}"
-                )
-            up_json = up_resp.json()
-            f_obj = up_json.get("file") or up_json
-            file_name = f_obj.get("name", "")
-            file_uri = f_obj.get("uri", "")
-            state = f_obj.get("state", "ACTIVE")
-            if not file_uri:
-                raise RuntimeError(f"Gemini upload returned no file URI: {up_resp.text[:250]}")
+    primary_model = models_to_try[0]
+    prompt = _build_gemini_prompt(is_video=is_video, language=language, context=context)
 
-            # 3. Poll until video finishes processing
-            for _ in range(45):
-                if state == "ACTIVE":
-                    break
-                if state == "FAILED":
-                    raise RuntimeError("Gemini Files API failed to process this media file.")
-                await asyncio.sleep(2.0)
-                poll = await client.get(
-                    f"{base_url}/v1beta/{file_name}",
-                    headers={"x-goog-api-key": GEMINI_API_KEY},
-                )
-                if poll.status_code != 200:
-                    raise RuntimeError(
-                        f"Gemini file status HTTP {poll.status_code}: {poll.text[:250]}"
+    async with GEMINI_LOCK:
+        # Pace back-to-back calls slightly to stay clear of burst RPM throttling
+        elapsed = time.monotonic() - _LAST_GEMINI_DONE
+        if _LAST_GEMINI_DONE > 0 and elapsed < GEMINI_MIN_GAP_SEC:
+            await asyncio.sleep(GEMINI_MIN_GAP_SEC - elapsed)
+
+        file_name = ""
+        transport = "inline"
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+            try:
+                if len(raw_bytes) <= INLINE_MAX_BYTES:
+                    b64_data = base64.b64encode(raw_bytes).decode("ascii")
+                    media_part = {"inline_data": {"mime_type": mime, "data": b64_data}}
+                else:
+                    transport = "files_api"
+                    file_name, file_uri = await _upload_via_files_api(
+                        client, base_url, raw_bytes, filename, mime
                     )
-                state = poll.json().get("state", "")
-            if state != "ACTIVE":
-                raise RuntimeError(f"Gemini file processing timed out (last state: {state}).")
+                    media_part = {"file_data": {"file_uri": file_uri, "mime_type": mime}}
 
-            # 4. Run multimodal analysis (video/audio part first, prompt second)
-            prompt = _build_gemini_prompt(language=language, context=context)
-            req_body = {
-                "contents": [
-                    {
-                        "role": "user",
-                        "parts": [
-                            {"file_data": {"file_uri": file_uri, "mime_type": mime}},
-                            {"text": prompt},
-                        ],
-                    }
-                ],
-                "generationConfig": {"temperature": 0.1},
-            }
+                errors = []
+                saw_rate_limit = False
 
-            last_err = ""
-            for model_id in GEMINI_MODELS:
-                gen = await client.post(
-                    f"{base_url}/v1beta/models/{model_id}:generateContent",
-                    headers={
-                        "x-goog-api-key": GEMINI_API_KEY,
-                        "Content-Type": "application/json",
-                    },
-                    json=req_body,
-                )
-                if gen.status_code == 200:
-                    data = gen.json()
-                    cands = data.get("candidates") or []
-                    if cands:
-                        parts_out = (cands[0].get("content") or {}).get("parts") or []
-                        text = "".join(p.get("text", "") for p in parts_out).strip()
-                        if text:
-                            return f"Model: Gemini {model_id} (multimodal video+audio)\n\n{text}"
-                        reason = cands[0].get("finishReason", "EMPTY")
-                        raise RuntimeError(f"Gemini {model_id} returned empty output ({reason}).")
-                    block = (data.get("promptFeedback") or {}).get("blockReason", "UNKNOWN")
-                    raise RuntimeError(f"Gemini {model_id} blocked or returned no candidates ({block}).")
-                last_err = f"{model_id} HTTP {gen.status_code}: {gen.text[:250]}"
-                if gen.status_code not in (404, 429, 500, 503):
-                    break
-            raise RuntimeError(f"Gemini analysis failed ({last_err})")
-        finally:
-            if file_name:
-                try:
-                    await client.delete(
-                        f"{base_url}/v1beta/{file_name}",
-                        headers={"x-goog-api-key": GEMINI_API_KEY},
+                for model_id in models_to_try:
+                    use_thinking_low = True
+                    # Up to 2 attempts per model (handles transient timeout/5xx or 400 on thinkingConfig)
+                    for attempt in range(2):
+                        gen_cfg: dict = {
+                            "temperature": 0.1,
+                            "responseMimeType": "application/json",
+                        }
+                        if use_thinking_low:
+                            gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
+
+                        req_body = {
+                            "contents": [
+                                {"role": "user", "parts": [media_part, {"text": prompt}]}
+                            ],
+                            "generationConfig": gen_cfg,
+                        }
+
+                        try:
+                            gen = await client.post(
+                                f"{base_url}/v1beta/models/{model_id}:generateContent",
+                                headers={
+                                    "x-goog-api-key": GEMINI_API_KEY,
+                                    "Content-Type": "application/json",
+                                },
+                                json=req_body,
+                                timeout=HTTP_TIMEOUT,
+                            )
+                        except httpx.TimeoutException as e:
+                            err_msg = _fmt_exc(f"generate({model_id}, try {attempt + 1})", e)
+                            errors.append(err_msg)
+                            if attempt == 0:
+                                await asyncio.sleep(2.0)
+                                continue
+                            break
+                        except Exception as e:
+                            errors.append(_fmt_exc(f"generate({model_id})", e))
+                            break
+
+                        if gen.status_code == 200:
+                            data = gen.json()
+                            cands = data.get("candidates") or []
+                            if not cands:
+                                block = (data.get("promptFeedback") or {}).get(
+                                    "blockReason", "UNKNOWN"
+                                )
+                                raise RuntimeError(
+                                    f"generate({model_id}): blocked or no candidates ({block})"
+                                )
+                            parts_out = (cands[0].get("content") or {}).get("parts") or []
+                            # Exclude hidden thinking parts from Gemini 3/4 thinking models
+                            raw_text = "".join(
+                                p.get("text", "")
+                                for p in parts_out
+                                if not p.get("thought")
+                            ).strip()
+                            if not raw_text:
+                                reason = cands[0].get("finishReason", "EMPTY")
+                                raise RuntimeError(
+                                    f"generate({model_id}): empty output ({reason})"
+                                )
+                            parsed = _extract_json(raw_text)
+                            meta = {
+                                "provider": "gemini",
+                                "model": model_id,
+                                "primary_model": primary_model,
+                                "degraded": model_id != primary_model,
+                                "media_type": media_type,
+                                "transport": transport,
+                            }
+                            return meta, parsed, raw_text
+
+                        snippet = gen.text[:250].replace("\n", " ")
+                        errors.append(f"{model_id} HTTP {gen.status_code}: {snippet}")
+
+                        if gen.status_code == 400 and use_thinking_low and "thinking" in snippet.lower():
+                            use_thinking_low = False
+                            continue
+                        if gen.status_code == 429:
+                            saw_rate_limit = True
+                            if attempt == 0:
+                                await asyncio.sleep(4.0)
+                                continue
+                            break
+                        if gen.status_code in (500, 502, 503, 504):
+                            if attempt == 0:
+                                await asyncio.sleep(2.5)
+                                continue
+                            break
+                        if gen.status_code == 404:
+                            break
+                        # Hard client error (401/403/400 bad media) -> fail immediately
+                        raise RuntimeError(f"generate({model_id}): HTTP {gen.status_code}: {snippet}")
+
+                joined = " | ".join(errors[-4:])
+                if saw_rate_limit:
+                    raise RateLimitError(
+                        f"All strong Gemini models hit rate limits ({joined}). "
+                        "Wait ~15-60s and retry, or pass allow_lite=true."
                     )
-                except Exception:
-                    pass
+                raise RuntimeError(f"Gemini analysis failed ({joined})")
+            finally:
+                _LAST_GEMINI_DONE = time.monotonic()
+                if file_name:
+                    try:
+                        await client.delete(
+                            f"{base_url}/v1beta/{file_name}",
+                            headers={"x-goog-api-key": GEMINI_API_KEY},
+                            timeout=15.0,
+                        )
+                    except Exception:
+                        pass
 
 
 async def _transcribe_bytes(
@@ -238,7 +496,10 @@ async def _transcribe_bytes(
     content_type: str = "",
     language: str = "",
     context: str = "",
-) -> str:
+    output_format: str = "text",
+    allow_lite: bool = False,
+    model_override: str = "",
+) -> tuple[str | dict, dict]:
     provider = _active_provider()
     if not provider:
         raise RuntimeError(
@@ -247,13 +508,38 @@ async def _transcribe_bytes(
         )
 
     mime = _resolve_mime(filename, content_type)
+    want_json = output_format.strip().lower() == "json"
 
     if provider == "gemini":
-        return await _analyze_with_gemini(
-            raw_bytes, filename=filename, mime=mime, language=language, context=context
+        meta, parsed, raw_text = await _analyze_with_gemini(
+            raw_bytes,
+            filename=filename,
+            mime=mime,
+            language=language,
+            context=context,
+            allow_lite=allow_lite,
+            model_override=model_override,
         )
+        headers = {
+            "X-AV-Provider": "gemini",
+            "X-AV-Model": meta["model"],
+            "X-AV-Degraded": "true" if meta["degraded"] else "false",
+            "X-AV-Media-Type": meta["media_type"],
+            "X-AV-Transport": meta["transport"],
+        }
+        if want_json:
+            payload = {
+                **meta,
+                "cast": (parsed or {}).get("cast", []),
+                "lines": (parsed or {}).get("lines", []),
+            }
+            if parsed is None:
+                payload["raw_text"] = raw_text
+            return payload, headers
+        return _render_text_output(meta, parsed, raw_text), headers
 
-    async with httpx.AsyncClient(timeout=120.0) as client:
+    # Non-Gemini audio fallbacks (Deepgram / Groq / HF)
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
         if provider == "deepgram":
             params = {
                 "model": "nova-3",
@@ -263,74 +549,99 @@ async def _transcribe_bytes(
                 "language": language.strip() or "multi",
             }
             r = await client.post(
-                "https://api.deepgram.com/v1/listen",
+                "[https://api.deepgram.com/v1/listen](https://api.deepgram.com/v1/listen)",
                 headers={"Authorization": f"Token {DEEPGRAM_API_KEY}", "Content-Type": mime},
                 params=params,
                 content=raw_bytes,
             )
             if r.status_code != 200:
-                raise RuntimeError(f"Deepgram HTTP {r.status_code}: {r.text[:250]}")
+                raise RuntimeError(f"deepgram: HTTP {r.status_code}: {r.text[:250]}")
             payload = r.json()
             utterances = payload.get("results", {}).get("utterances") or []
-            lines = []
+            lines_obj = []
+            lines_txt = []
             for u in utterances:
                 txt = (u.get("transcript") or "").strip()
                 if not txt:
                     continue
-                start = float(u.get("start") or 0.0)
-                spk = u.get("speaker")
-                tag = f"[Speaker {spk}] " if spk is not None else ""
-                lines.append(f"[{_fmt_ts(start)}] {tag}{txt}")
-            return "Model: Deepgram nova-3 (diarized)\n" + "\n".join(lines)
+                ts = _fmt_ts(float(u.get("start") or 0.0))
+                spk = f"Speaker {u.get('speaker')}" if u.get("speaker") is not None else "Unknown"
+                lines_obj.append(
+                    {"ts": ts, "speaker": spk, "presence": "audio-only", "tone": "", "text": txt, "overlapping": False}
+                )
+                lines_txt.append(f"[{ts}] {spk}: \"{txt}\"")
+            headers = {"X-AV-Provider": "deepgram", "X-AV-Model": "nova-3", "X-AV-Degraded": "false", "X-AV-Media-Type": "audio"}
+            if want_json:
+                return {"provider": "deepgram", "model": "nova-3", "degraded": False, "media_type": "audio", "cast": [], "lines": lines_obj}, headers
+            return "Model: Deepgram nova-3 (diarized)\n\n" + "\n".join(lines_txt), headers
 
         if provider == "groq":
-            headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
+            headers_auth = {"Authorization": f"Bearer {GROQ_API_KEY}"}
             last_err = ""
             for model_id in ("whisper-large-v3", "whisper-large-v3-turbo"):
                 data = {"model": model_id, "response_format": "verbose_json"}
                 if language.strip():
                     data["language"] = language.strip()
                 r = await client.post(
-                    "https://api.groq.com/openai/v1/audio/transcriptions",
-                    headers=headers,
+                    "[https://api.groq.com/openai/v1/audio/transcriptions](https://api.groq.com/openai/v1/audio/transcriptions)",
+                    headers=headers_auth,
                     data=data,
                     files={"file": (filename, raw_bytes, mime)},
                 )
                 if r.status_code == 200:
                     payload = r.json()
-                    lines = [
-                        f"[{_fmt_ts(float(seg.get('start') or 0.0))}] {(seg.get('text') or '').strip()}"
-                        for seg in (payload.get("segments") or [])
-                        if (seg.get("text") or "").strip()
-                    ]
-                    return f"Model: Groq {model_id}\n" + "\n".join(lines)
+                    segs = [s for s in (payload.get("segments") or []) if (s.get("text") or "").strip()]
+                    headers = {"X-AV-Provider": "groq", "X-AV-Model": model_id, "X-AV-Degraded": "false", "X-AV-Media-Type": "audio"}
+                    if want_json:
+                        lines_obj = [
+                            {"ts": _fmt_ts(float(s.get("start") or 0.0)), "speaker": "Unknown", "presence": "audio-only", "tone": "", "text": s["text"].strip(), "overlapping": False}
+                            for s in segs
+                        ]
+                        return {"provider": "groq", "model": model_id, "degraded": False, "media_type": "audio", "cast": [], "lines": lines_obj}, headers
+                    lines_txt = [f"[{_fmt_ts(float(s.get('start') or 0.0))}] {s['text'].strip()}" for s in segs]
+                    return f"Model: Groq {model_id}\n\n" + "\n".join(lines_txt), headers
                 last_err = f"{model_id} HTTP {r.status_code}: {r.text[:250]}"
-            raise RuntimeError(f"Groq transcription failed ({last_err})")
+            raise RuntimeError(f"groq: {last_err}")
 
         r = await client.post(
-            "https://router.huggingface.co/hf-inference/models/openai/whisper-large-v3",
+            "[https://router.huggingface.co/hf-inference/models/openai/whisper-large-v3](https://router.huggingface.co/hf-inference/models/openai/whisper-large-v3)",
             headers={"Authorization": f"Bearer {HF_TOKEN}", "Content-Type": mime},
             params={"return_timestamps": "true"},
             content=raw_bytes,
         )
         if r.status_code != 200:
-            raise RuntimeError(f"HF Whisper HTTP {r.status_code}: {r.text[:250]}")
+            raise RuntimeError(f"hf: HTTP {r.status_code}: {r.text[:250]}")
         payload = r.json()
-        lines = [
-            f"[{_fmt_ts(float((ch.get('timestamp') or [0.0])[0] or 0.0))}] {(ch.get('text') or '').strip()}"
-            for ch in (payload.get("chunks") or [])
-            if (ch.get("text") or "").strip()
-        ]
-        return "Model: HF whisper-large-v3\n" + "\n".join(lines)
+        chunks = [c for c in (payload.get("chunks") or []) if (c.get("text") or "").strip()]
+        headers = {"X-AV-Provider": "hf", "X-AV-Model": "whisper-large-v3", "X-AV-Degraded": "false", "X-AV-Media-Type": "audio"}
+        if want_json:
+            lines_obj = [
+                {"ts": _fmt_ts(float((c.get("timestamp") or [0.0])[0] or 0.0)), "speaker": "Unknown", "presence": "audio-only", "tone": "", "text": c["text"].strip(), "overlapping": False}
+                for c in chunks
+            ]
+            return {"provider": "hf", "model": "whisper-large-v3", "degraded": False, "media_type": "audio", "cast": [], "lines": lines_obj}, headers
+        lines_txt = [f"[{_fmt_ts(float((c.get('timestamp') or [0.0])[0] or 0.0))}] {c['text'].strip()}" for c in chunks]
+        return "Model: HF whisper-large-v3\n\n" + "\n".join(lines_txt), headers
 
 
 @mcp.custom_route("/", methods=["GET"])
 async def health(request: Request):
-    return JSONResponse({"status": "ok", "provider": _active_provider() or "none"})
+    return JSONResponse(
+        {
+            "status": "ok",
+            "provider": _active_provider() or "none",
+            "gemini_models": list(STRONG_GEMINI_MODELS),
+            "inline_max_mb": INLINE_MAX_BYTES // (1024 * 1024),
+        }
+    )
 
 
 async def _handle_upload(request: Request):
-    form = await request.form()
+    try:
+        form = await request.form()
+    except Exception as e:
+        return PlainTextResponse(f"Error: {_fmt_exc('parse_form', e)}", status_code=400)
+
     upload = form.get("file")
     if not upload or not hasattr(upload, "read"):
         return PlainTextResponse("Error: missing 'file' upload field.", status_code=400)
@@ -338,17 +649,40 @@ async def _handle_upload(request: Request):
     await upload.close()
     if not raw:
         return PlainTextResponse("Error: uploaded media file is empty.", status_code=400)
+
     language = str(form.get("language", "") or "").strip()
     context = str(form.get("context", "") or "").strip()
+    output_format = str(
+        form.get("format", "") or request.query_params.get("format", "text") or "text"
+    ).strip()
+    allow_lite = str(
+        form.get("allow_lite", "") or request.query_params.get("allow_lite", "")
+    ).strip().lower() in ("1", "true", "yes")
+    model_override = str(
+        form.get("model", "") or request.query_params.get("model", "")
+    ).strip()
+
     filename = getattr(upload, "filename", "clip.mp4") or "clip.mp4"
     ctype = getattr(upload, "content_type", "") or ""
+
     try:
-        result = await _transcribe_bytes(
-            raw, filename=filename, content_type=ctype, language=language, context=context
+        body, resp_headers = await _transcribe_bytes(
+            raw,
+            filename=filename,
+            content_type=ctype,
+            language=language,
+            context=context,
+            output_format=output_format,
+            allow_lite=allow_lite,
+            model_override=model_override,
         )
-        return PlainTextResponse(result)
+        if isinstance(body, dict):
+            return JSONResponse(body, headers=resp_headers)
+        return PlainTextResponse(body, headers=resp_headers)
+    except RateLimitError as e:
+        return PlainTextResponse(f"Error: {e}", status_code=429)
     except Exception as e:
-        return PlainTextResponse(f"Error: {e}", status_code=500)
+        return PlainTextResponse(f"Error: {_fmt_exc('transcribe', e)}", status_code=500)
 
 
 @mcp.custom_route("/api/transcribe", methods=["POST"])
@@ -362,30 +696,41 @@ async def api_analyze(request: Request):
 
 
 @mcp.tool()
-async def transcribe_audio_url(url: str, language: str = "", context: str = "") -> str:
+async def transcribe_audio_url(
+    url: str, language: str = "", context: str = "", output_format: str = "text"
+) -> str:
     """Analyze a PUBLIC audio/video URL with multimodal speaker-attributed transcription.
 
     For LOCAL attached video/audio files in your bash sandbox, NEVER base64-chunk or pass them through MCP. Instead:
     1. Video+Audio analysis (compact 480p mp4 so the server sees lip sync, cuts, and voices together): run
-       `ffmpeg -y -i "<clip>" -vf "scale=-2:480" -c:v libx264 -preset veryfast -crf 28 -c:a aac -b:a 96k -ac 1 -movflags +faststart /tmp/clip480.mp4 2>/dev/null && curl -sS -F "file=@/tmp/clip480.mp4;type=video/mp4" -F "context=<known character names>" https://hf-av-mcp.onrender.com/api/transcribe`
-       (For audio-only files, extract FLAC with `-vn -ac 1 -ar 16000 -c:a flac /tmp/a.flac` instead.)
+       `ffmpeg -y -i "<clip>" -vf "scale=-2:480" -c:v libx264 -preset veryfast -crf 28 -c:a aac -b:a 96k -ac 1 -movflags +faststart /tmp/clip480.mp4 2>/dev/null && curl -sS -F "file=@/tmp/clip480.mp4;type=video/mp4" -F "context=<known character names>" [https://hf-av-mcp.onrender.com/api/transcribe](https://hf-av-mcp.onrender.com/api/transcribe)`
+       (Add `-F "format=json"` for strict JSON output. For audio-only files, extract FLAC with `-vn -ac 1 -ar 16000 -c:a flac /tmp/a.flac` instead.)
     2. Visuals for Claude (individual frames, never contact grids): extract key timestamps from the ORIGINAL clip with
-       `ffmpeg -y -ss <MM:SS> -i "<clip>" -frames:v 1 -vf "scale=896:504:force_original_aspect_ratio=decrease" -q:v 4 /tmp/f1.jpg 2>/dev/null`
+       `ffmpeg -y -ss <MM:SS.t> -i "<clip>" -frames:v 1 -vf "scale=896:504:force_original_aspect_ratio=decrease" -q:v 4 /tmp/f1.jpg 2>/dev/null`
        (use `1344:756` only for tiny text) and inspect each frame directly with Read.
     """
     async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
-        r = await client.get(url.strip())
+        try:
+            r = await client.get(url.strip())
+        except Exception as e:
+            return f"Download failed: {_fmt_exc('fetch_url', e)}"
         if r.status_code != 200:
             return f"Could not download {url} (HTTP {r.status_code})."
         ctype = r.headers.get("content-type", "video/mp4").split(";")[0]
         fname = url.split("?")[0].rsplit("/", 1)[-1] or "clip.mp4"
         raw = r.content
     try:
-        return await _transcribe_bytes(
-            raw, filename=fname, content_type=ctype, language=language, context=context
+        body, _ = await _transcribe_bytes(
+            raw,
+            filename=fname,
+            content_type=ctype,
+            language=language,
+            context=context,
+            output_format=output_format,
         )
+        return json.dumps(body, indent=2) if isinstance(body, dict) else body
     except Exception as e:
-        return f"Analysis failed: {e}"
+        return f"Analysis failed: {_fmt_exc('transcribe_url', e)}"
 
 
 if __name__ == "__main__":
