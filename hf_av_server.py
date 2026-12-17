@@ -10,7 +10,7 @@ from starlette.responses import PlainTextResponse, JSONResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-SERVER_VERSION = "v3"
+SERVER_VERSION = "v4"
 GEMINI_HOST = "generativelanguage.googleapis.com"
 
 
@@ -63,7 +63,7 @@ GEMINI_MIN_GAP_SEC = float(os.environ.get("GEMINI_MIN_GAP_SEC", "2.0"))
 GEMINI_LOCK = asyncio.Lock()
 _LAST_GEMINI_DONE = 0.0
 
-HTTP_TIMEOUT = httpx.Timeout(connect=15.0, read=75.0, write=45.0, pool=15.0)
+HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=45.0, write=30.0, pool=10.0)
 UPLOAD_TIMEOUT = httpx.Timeout(connect=15.0, read=60.0, write=90.0, pool=15.0)
 
 EXT_MIME = {
@@ -83,7 +83,11 @@ EXT_MIME = {
 
 
 class RateLimitError(RuntimeError):
-    """Raised when all allowed upstream models are rate-limited (HTTP 429)."""
+    """Raised when all allowed upstream models hit quota/rate limits (HTTP 429)."""
+
+
+class UpstreamUnavailableError(RuntimeError):
+    """Raised when upstream models are temporarily overloaded or timed out (HTTP 503)."""
 
 
 def _fmt_exc(step: str, exc: Exception) -> str:
@@ -403,15 +407,17 @@ async def _analyze_with_gemini(
 
                 errors = []
                 saw_rate_limit = False
+                saw_unavailable = False
 
                 for model_id in models_to_try:
                     use_thinking_low = True
                     generate_url = _https(GEMINI_HOST, f"v1beta/models/{model_id}:generateContent")
-                    for attempt in range(2):
-                        gen_cfg: dict = {
-                            "temperature": 0.1,
-                            "responseMimeType": "application/json",
-                        }
+
+                    # Single real attempt per model (only loops once if 400 rejects thinkingConfig)
+                    for _ in range(2):
+                        gen_cfg: dict = {"responseMimeType": "application/json"}
+                        if not model_id.startswith("gemini-4"):
+                            gen_cfg["temperature"] = 0.1
                         if use_thinking_low:
                             gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
 
@@ -433,16 +439,12 @@ async def _analyze_with_gemini(
                                 timeout=HTTP_TIMEOUT,
                             )
                         except httpx.TimeoutException as e:
-                            errors.append(
-                                _fmt_exc(f"generate({model_id}, try {attempt + 1})", e)
-                            )
-                            if attempt == 0:
-                                await asyncio.sleep(2.0)
-                                continue
+                            saw_unavailable = True
+                            errors.append(_fmt_exc(f"{model_id}", e))
                             break
                         except Exception as e:
                             errors.append(
-                                _fmt_exc(f"generate({model_id}, url={generate_url!r})", e)
+                                _fmt_exc(f"{model_id}(url={generate_url!r})", e)
                             )
                             break
 
@@ -478,32 +480,33 @@ async def _analyze_with_gemini(
                             }
                             return meta, parsed, raw_text
 
-                        snippet = gen.text[:250].replace("\n", " ")
-                        errors.append(f"{model_id} HTTP {gen.status_code}: {snippet}")
+                        snippet = gen.text[:200].replace("\n", " ")
 
                         if gen.status_code == 400 and use_thinking_low and "thinking" in snippet.lower():
                             use_thinking_low = False
                             continue
+
+                        errors.append(f"{model_id} HTTP {gen.status_code}: {snippet}")
+
                         if gen.status_code == 429:
                             saw_rate_limit = True
-                            if attempt == 0:
-                                await asyncio.sleep(4.0)
-                                continue
                             break
                         if gen.status_code in (500, 502, 503, 504):
-                            if attempt == 0:
-                                await asyncio.sleep(2.5)
-                                continue
+                            saw_unavailable = True
                             break
                         if gen.status_code == 404:
                             break
                         raise RuntimeError(f"generate({model_id}): HTTP {gen.status_code}: {snippet}")
 
-                joined = " | ".join(errors[-4:])
+                joined = " | ".join(errors)
+                if saw_unavailable:
+                    raise UpstreamUnavailableError(
+                        f"Gemini upstream busy/unavailable ({joined}). Retry later."
+                    )
                 if saw_rate_limit:
                     raise RateLimitError(
-                        f"All strong Gemini models hit rate limits ({joined}). "
-                        "Wait ~15-60s and retry, or pass allow_lite=true."
+                        f"All strong Gemini models hit quota/rate limits ({joined}). "
+                        "Wait for reset or pass allow_lite=true."
                     )
                 raise RuntimeError(f"Gemini analysis failed ({joined})")
             finally:
@@ -717,6 +720,8 @@ async def _handle_upload(request: Request):
         if isinstance(body, dict):
             return JSONResponse(body, headers=resp_headers)
         return PlainTextResponse(body, headers=resp_headers)
+    except UpstreamUnavailableError as e:
+        return PlainTextResponse(f"Error: {e}", status_code=503)
     except RateLimitError as e:
         return PlainTextResponse(f"Error: {e}", status_code=429)
     except Exception as e:
