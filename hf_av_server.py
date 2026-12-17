@@ -10,7 +10,7 @@ from starlette.responses import PlainTextResponse, JSONResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-SERVER_VERSION = "v5"
+SERVER_VERSION = "v6"
 GEMINI_HOST = "generativelanguage.googleapis.com"
 
 
@@ -22,29 +22,23 @@ def _https(host: str, path: str = "") -> str:
 
 
 SERVER_INSTRUCTIONS = (
-    "LOW-TOKEN MULTIMODAL AUDIO/VIDEO WORKFLOW FOR ATTACHED CLIPS:\n"
-    "1. NEVER base64-encode or chunk local media files into chat. Save each transcript locally "
-    "after one call and reuse it—do not re-upload the same clip or run multi-call probe loops.\n"
-    "2. MULTI-SPEAKER VIDEO SCENES (default provider=gemini; send full 2-5 min scenes in ONE call "
-    "instead of 20s slices to conserve daily RPD and keep speaker identity consistent):\n"
-    "   ffmpeg -y -i \"<clip>\" -vf \"scale=-2:480\" -c:v libx264 -preset veryfast -crf 28 "
+    "AUDIO/VIDEO TRANSCRIPTION WORKFLOW:\n"
+    "1. SKILL PRIORITY: If this workspace/project has a media or research skill (such as /fanfic-tools "
+    "or a research skill) that wraps this endpoint, ALWAYS follow that skill and NEVER call curl or "
+    "pull frames manually.\n"
+    "2. STANDALONE CHATS ONLY (no project media skill loaded):\n"
+    "   - NEVER base64-encode or chunk local media files into chat. Save transcripts to disk and reuse them.\n"
+    "   - Fast audio transcript (provider=groq; 16 kHz mono FLAC, max 25 MB; do NOT send context to Groq):\n"
+    "     ffmpeg -y -i \"<clip>\" -vn -ac 1 -ar 16000 -c:a flac /tmp/a.flac 2>/dev/null\n"
+    "     curl -sS -F \"file=@/tmp/a.flac;type=audio/flac\" -F \"provider=groq\" -F \"format=json\" "
+    + _https("hf-av-mcp.onrender.com", "api/transcribe")
+    + "\n"
+    "   - Multi-speaker video attribution (default provider=gemini; send full 2-5 min scenes in ONE call):\n"
+    "     ffmpeg -y -i \"<clip>\" -vf \"scale=-2:480\" -c:v libx264 -preset veryfast -crf 28 "
     "-c:a aac -b:a 96k -ac 1 -movflags +faststart /tmp/clip480.mp4 2>/dev/null\n"
-    "   curl -sS -F \"file=@/tmp/clip480.mp4;type=video/mp4\" -F \"format=json\" "
+    "     curl -sS -F \"file=@/tmp/clip480.mp4;type=video/mp4\" -F \"format=json\" "
     "-F \"context=<known character names or scene context>\" "
     + _https("hf-av-mcp.onrender.com", "api/transcribe")
-    + "\n"
-    "3. SINGLE-SPEAKER / NARRATION / AUDIO-ONLY / GEMINI 429-503 FALLBACK (provider=groq; "
-    "saves Gemini daily quota using lossless 16 kHz mono FLAC, max 25 MB):\n"
-    "   ffmpeg -y -i \"<clip>\" -vn -ac 1 -ar 16000 -c:a flac /tmp/a.flac 2>/dev/null\n"
-    "   curl -sS -F \"file=@/tmp/a.flac;type=audio/flac\" -F \"provider=groq\" -F \"format=json\" "
-    "-F \"context=<optional character names for spelling>\" "
-    + _https("hf-av-mcp.onrender.com", "api/transcribe")
-    + "\n"
-    "4. VISUALS FOR CLAUDE (direct eyes, no contact grids): Extract individual full-clarity frames "
-    "from the ORIGINAL clip at key timestamps returned above and inspect them directly with Read:\n"
-    "   ffmpeg -y -ss <MM:SS.t> -i \"<clip>\" -frames:v 1 "
-    "-vf \"scale=896:504:force_original_aspect_ratio=decrease\" -q:v 4 /tmp/f1.jpg 2>/dev/null\n"
-    "   (Use scale=1344:756:force_original_aspect_ratio=decrease only when reading tiny on-screen text.)"
 )
 
 mcp = FastMCP(
@@ -64,14 +58,24 @@ HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 STRONG_GEMINI_MODELS = ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash")
 LITE_GEMINI_MODELS = ("gemini-3.5-flash-lite",)
 
-INLINE_MAX_BYTES = 12 * 1024 * 1024  # 12 MB raw (~16 MB b64, safely under 20 MB inline limit)
+# Small clips (<3 MB) go inline; multi-minute clips upload ONCE via Files API for fast fallback reuse
+INLINE_MAX_BYTES = 3 * 1024 * 1024
 GROQ_MAX_BYTES = 25 * 1024 * 1024  # 25 MB free-tier direct upload cap
 GEMINI_MIN_GAP_SEC = float(os.environ.get("GEMINI_MIN_GAP_SEC", "2.0"))
 GEMINI_LOCK = asyncio.Lock()
 _LAST_GEMINI_DONE = 0.0
 
 HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=45.0, write=30.0, pool=10.0)
+GEMINI_TIMEOUT = httpx.Timeout(connect=10.0, read=120.0, write=45.0, pool=10.0)
 UPLOAD_TIMEOUT = httpx.Timeout(connect=15.0, read=60.0, write=90.0, pool=15.0)
+
+MEDIA_RES_MAP = {
+    "low": "MEDIA_RESOLUTION_LOW",
+    "medium": "MEDIA_RESOLUTION_MEDIUM",
+    "high": "MEDIA_RESOLUTION_HIGH",
+    "default": "",
+    "unspecified": "",
+}
 
 EXT_MIME = {
     ".mp4": "video/mp4",
@@ -415,10 +419,14 @@ async def _analyze_with_gemini(
     context: str = "",
     allow_lite: bool = False,
     model_override: str = "",
+    media_resolution: str = "low",
 ) -> tuple[dict, dict | None, str]:
     global _LAST_GEMINI_DONE
     is_video = mime.startswith("video/")
     media_type = "video" if is_video else "audio"
+
+    res_key = (media_resolution or "low").strip().lower()
+    resolved_media_res = MEDIA_RES_MAP.get(res_key, "MEDIA_RESOLUTION_LOW") if is_video else ""
 
     if model_override.strip():
         models_to_try = (model_override.strip(),)
@@ -437,7 +445,7 @@ async def _analyze_with_gemini(
 
         file_name = ""
         transport = "inline"
-        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=GEMINI_TIMEOUT, trust_env=False) as client:
             try:
                 if len(raw_bytes) <= INLINE_MAX_BYTES:
                     b64_data = base64.b64encode(raw_bytes).decode("ascii")
@@ -455,15 +463,18 @@ async def _analyze_with_gemini(
 
                 for model_id in models_to_try:
                     use_thinking_low = True
+                    use_media_res = bool(resolved_media_res)
                     generate_url = _https(GEMINI_HOST, f"v1beta/models/{model_id}:generateContent")
 
-                    # Single real attempt per model (only loops once if 400 rejects thinkingConfig)
-                    for _ in range(2):
+                    # Single real attempt per model (only retries on 400 if a config flag is unsupported)
+                    for _ in range(3):
                         gen_cfg: dict = {"responseMimeType": "application/json"}
                         if not model_id.startswith("gemini-4"):
                             gen_cfg["temperature"] = 0.1
                         if use_thinking_low:
                             gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
+                        if use_media_res:
+                            gen_cfg["mediaResolution"] = resolved_media_res
 
                         req_body = {
                             "contents": [
@@ -480,7 +491,7 @@ async def _analyze_with_gemini(
                                     "Content-Type": "application/json",
                                 },
                                 json=req_body,
-                                timeout=HTTP_TIMEOUT,
+                                timeout=GEMINI_TIMEOUT,
                             )
                         except httpx.TimeoutException as e:
                             saw_unavailable = True
@@ -525,9 +536,13 @@ async def _analyze_with_gemini(
                             return meta, parsed, raw_text
 
                         snippet = gen.text[:200].replace("\n", " ")
+                        low_snip = snippet.lower()
 
-                        if gen.status_code == 400 and use_thinking_low and "thinking" in snippet.lower():
+                        if gen.status_code == 400 and use_thinking_low and "thinking" in low_snip:
                             use_thinking_low = False
+                            continue
+                        if gen.status_code == 400 and use_media_res and ("mediaresolution" in low_snip or "media_resolution" in low_snip):
+                            use_media_res = False
                             continue
 
                         errors.append(f"{model_id} HTTP {gen.status_code}: {snippet}")
@@ -550,7 +565,7 @@ async def _analyze_with_gemini(
                 if saw_rate_limit:
                     raise RateLimitError(
                         f"All strong Gemini models hit quota/rate limits ({joined}). "
-                        "Use provider=groq for single-speaker audio, wait for reset, or pass allow_lite=true."
+                        "Use provider=groq for audio, wait for reset, or pass allow_lite=true."
                     )
                 raise RuntimeError(f"Gemini analysis failed ({joined})")
             finally:
@@ -576,6 +591,7 @@ async def _transcribe_bytes(
     allow_lite: bool = False,
     model_override: str = "",
     provider_override: str = "",
+    media_resolution: str = "low",
 ) -> tuple[str | dict, dict]:
     provider = _resolve_provider(provider_override)
     mime = _resolve_mime(filename, content_type)
@@ -590,6 +606,7 @@ async def _transcribe_bytes(
             context=context,
             allow_lite=allow_lite,
             model_override=model_override,
+            media_resolution=media_resolution,
         )
         headers = {
             "X-AV-Version": SERVER_VERSION,
@@ -630,12 +647,10 @@ async def _transcribe_bytes(
             saw_unavailable = False
 
             for model_id in groq_models:
+                # Never forward context to Whisper's prompt field (causes dropped openings/hallucinations)
                 data = {"model": model_id, "response_format": "verbose_json"}
                 if language.strip():
                     data["language"] = language.strip()
-                if context.strip():
-                    # Groq Whisper prompt is capped at 224 tokens; keep compact for name spelling
-                    data["prompt"] = context.strip()[:600]
                 try:
                     r = await client.post(
                         _https("api.groq.com", "openai/v1/audio/transcriptions"),
@@ -780,6 +795,8 @@ async def health(request: Request):
             "gemini_origin": _https(GEMINI_HOST),
             "gemini_models": list(STRONG_GEMINI_MODELS),
             "inline_max_mb": INLINE_MAX_BYTES // (1024 * 1024),
+            "gemini_read_timeout_sec": int(GEMINI_TIMEOUT.read),
+            "video_media_resolution": "MEDIA_RESOLUTION_LOW",
         }
     )
 
@@ -821,6 +838,9 @@ async def _handle_upload(request: Request):
     provider_override = str(
         form.get("provider", "") or request.query_params.get("provider", "")
     ).strip()
+    media_resolution = str(
+        form.get("media_resolution", "") or request.query_params.get("media_resolution", "low") or "low"
+    ).strip()
 
     try:
         body, resp_headers = await _transcribe_bytes(
@@ -833,6 +853,7 @@ async def _handle_upload(request: Request):
             allow_lite=allow_lite,
             model_override=model_override,
             provider_override=provider_override,
+            media_resolution=media_resolution,
         )
         if isinstance(body, dict):
             return JSONResponse(body, headers=resp_headers)
@@ -865,17 +886,15 @@ async def transcribe_audio_url(
     output_format: str = "text",
     provider: str = "",
 ) -> str:
-    """Analyze a PUBLIC audio/video URL with multimodal speaker-attributed transcription.
+    """Analyze a PUBLIC audio/video URL with transcription/speaker attribution.
 
-    For LOCAL attached video/audio files in your bash sandbox, NEVER base64-chunk or pass them through MCP.
-    Save transcripts once per scene and never run multi-call stress tests.
-    1. Multi-speaker video scenes (default provider=gemini; send full 2-5 min scenes in ONE call): run
+    For LOCAL attached clips: if this workspace has a media/research skill (like /fanfic-tools),
+    always use that skill's script instead of calling curl manually. In standalone chats with no
+    media skill loaded:
+    1. Fast audio transcript (provider=groq; do NOT pass context to Groq):
+       `ffmpeg -y -i "<clip>" -vn -ac 1 -ar 16000 -c:a flac /tmp/a.flac 2>/dev/null && curl -sS -F "file=@/tmp/a.flac;type=audio/flac" -F "provider=groq" -F "format=json" [https://hf-av-mcp.onrender.com/api/transcribe](https://hf-av-mcp.onrender.com/api/transcribe)`
+    2. Multi-speaker video attribution (default provider=gemini; full 2-5 min scene in ONE call):
        `ffmpeg -y -i "<clip>" -vf "scale=-2:480" -c:v libx264 -preset veryfast -crf 28 -c:a aac -b:a 96k -ac 1 -movflags +faststart /tmp/clip480.mp4 2>/dev/null && curl -sS -F "file=@/tmp/clip480.mp4;type=video/mp4" -F "format=json" -F "context=<known character names>" [https://hf-av-mcp.onrender.com/api/transcribe](https://hf-av-mcp.onrender.com/api/transcribe)`
-    2. Single-speaker / narration / audio-only / Gemini 429-503 fallback (provider=groq, lossless FLAC, max 25 MB): run
-       `ffmpeg -y -i "<clip>" -vn -ac 1 -ar 16000 -c:a flac /tmp/a.flac 2>/dev/null && curl -sS -F "file=@/tmp/a.flac;type=audio/flac" -F "provider=groq" -F "format=json" -F "context=<character names>" [https://hf-av-mcp.onrender.com/api/transcribe](https://hf-av-mcp.onrender.com/api/transcribe)`
-    3. Visuals for Claude (individual frames, never contact grids): extract key timestamps from the ORIGINAL clip with
-       `ffmpeg -y -ss <MM:SS.t> -i "<clip>" -frames:v 1 -vf "scale=896:504:force_original_aspect_ratio=decrease" -q:v 4 /tmp/f1.jpg 2>/dev/null`
-       (use `1344:756` only for tiny text) and inspect each frame directly with Read.
     """
     async with httpx.AsyncClient(follow_redirects=True, timeout=60.0, trust_env=False) as client:
         try:
