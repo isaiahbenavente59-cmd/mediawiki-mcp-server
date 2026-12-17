@@ -10,7 +10,7 @@ from starlette.responses import PlainTextResponse, JSONResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-SERVER_VERSION = "v6"
+SERVER_VERSION = "v7"
 GEMINI_HOST = "generativelanguage.googleapis.com"
 
 
@@ -57,6 +57,7 @@ HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 # Strong free-tier multimodal models only; flash-lite is opt-in via allow_lite=true
 STRONG_GEMINI_MODELS = ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash")
 LITE_GEMINI_MODELS = ("gemini-3.5-flash-lite",)
+GROQ_MODELS = ("whisper-large-v3-turbo", "whisper-large-v3")
 
 # Small clips (<3 MB) go inline; multi-minute clips upload ONCE via Files API for fast fallback reuse
 INLINE_MAX_BYTES = 3 * 1024 * 1024
@@ -224,14 +225,29 @@ def _build_gemini_prompt(is_video: bool, language: str = "", context: str = "") 
         )
         cast_rule = (
             "- cast: array of objects {\"name\": string, \"traits\": string} listing each speaking "
-            "character with a concise visual + vocal identifier (use known names if recognizable "
-            "or provided in Context; never use lazy one-word labels like 'MAN' when distinctive "
-            "visual traits exist)."
+            "character with a concise visual + vocal identifier. ONLY use a proper character name "
+            "if it is explicitly provided in Context or clearly spoken aloud in the clip. NEVER "
+            "guess or recall character names from outside franchise knowledge—when unnamed, use a "
+            "consistent visual/role label (e.g., 'Black-Haired Chief', 'Red-Haired Girl'), never a "
+            "generic single word like 'MAN'."
         )
         line_rule = (
             "- lines: chronological array of spoken lines and story-relevant non-verbal audio beats, "
-            "each as {\"ts\": \"MM:SS.t\", \"speaker\": string, \"presence\": \"on-screen\"|\"off-screen\"|\"voiceover\"|\"sfx\", "
+            "each as {\"ts\": \"MM:SS.t\", \"speaker\": string, \"presence\": "
+            "\"on-screen\"|\"off-screen\"|\"inner-monologue\"|\"voiceover\"|\"sfx\", "
             "\"tone\": string, \"text\": string, \"overlapping\": boolean}."
+        )
+        presence_rule = (
+            "- STRICT presence definitions (do not lump everything out of shot into voiceover):\n"
+            "  * \"on-screen\": audible speech delivered by a character visible in frame.\n"
+            "  * \"off-screen\": audible speech heard by other characters while the speaker is out of "
+            "frame, behind a cutaway, or facing away during a panning/background shot.\n"
+            "  * \"inner-monologue\": silent internal thoughts nobody else in the scene can hear "
+            "(closed mouth, reverb/echo filter, or private mental commentary).\n"
+            "  * \"voiceover\": external narration or retrospective commentary ONLY.\n"
+            "  * \"sfx\": non-verbal story-relevant sound effects ONLY (explosions, impacts, gunshots, "
+            "door slams, sudden music cuts). For every sfx entry, set \"speaker\": \"SFX\" and "
+            "\"presence\": \"sfx\"—never log sound effects as spoken dialogue under a character's name."
         )
         cue_rule = (
             "Use BOTH visual cues (lip movement, framing, gestures) AND consistent voice timbre to "
@@ -245,13 +261,17 @@ def _build_gemini_prompt(is_video: bool, language: str = "", context: str = "") 
         cast_rule = (
             "- cast: array of objects {\"name\": string, \"traits\": string} listing each speaker "
             "using ONLY audible vocal traits (pitch, register, cadence, accent, tone) or names "
-            "provided in Context. NEVER invent or guess physical appearance, hair color, clothing, "
-            "glasses, weapons, or visual scenes."
+            "provided in Context or spoken aloud in the recording. NEVER invent physical appearance, "
+            "hair color, clothing, glasses, weapons, or unverified franchise names."
         )
         line_rule = (
             "- lines: chronological array of spoken lines and story-relevant audio beats, each as "
-            "{\"ts\": \"MM:SS.t\", \"speaker\": string, \"presence\": \"audio-only\", "
+            "{\"ts\": \"MM:SS.t\", \"speaker\": string, \"presence\": \"audio-only\"|\"sfx\", "
             "\"tone\": string, \"text\": string, \"overlapping\": boolean}."
+        )
+        presence_rule = (
+            "- For non-verbal audio beats (explosions, impacts, gunshots), set \"speaker\": \"SFX\" "
+            "and \"presence\": \"sfx\". For all spoken lines, use \"presence\": \"audio-only\"."
         )
         cue_rule = (
             "Separate speakers strictly by voice timbre and delivery. Do NOT describe visuals or "
@@ -268,6 +288,7 @@ def _build_gemini_prompt(is_video: bool, language: str = "", context: str = "") 
         "Rules:",
         cast_rule,
         line_rule,
+        presence_rule,
         f"- {cue_rule}",
         "- Use tenths-of-a-second timestamps in MM:SS.t format (e.g., \"00:04.2\").",
         "- Never merge two different speakers into one entry. If characters overlap, split onto consecutive entries with \"overlapping\": true.",
@@ -639,7 +660,7 @@ async def _transcribe_bytes(
             groq_models = (
                 (model_override.strip(),)
                 if model_override.strip()
-                else ("whisper-large-v3", "whisper-large-v3-turbo")
+                else GROQ_MODELS
             )
             primary_groq = groq_models[0]
             errors = []
@@ -794,6 +815,7 @@ async def health(request: Request):
             "available_providers": _available_providers(),
             "gemini_origin": _https(GEMINI_HOST),
             "gemini_models": list(STRONG_GEMINI_MODELS),
+            "groq_models": list(GROQ_MODELS),
             "inline_max_mb": INLINE_MAX_BYTES // (1024 * 1024),
             "gemini_read_timeout_sec": int(GEMINI_TIMEOUT.read),
             "video_media_resolution": "MEDIA_RESOLUTION_LOW",
